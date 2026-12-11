@@ -2,7 +2,7 @@
 
 All notable changes to Project Otter. Versions follow [semantic versioning](https://semver.org).
 
-## Unreleased
+## 0.2.5 (2026-12-11)
 
 ### Fixed
 - Windows: Otter opens its window on machines without a graphics driver (e.g. VirtualBox); the DirectX 12 renderer was missing from the build.

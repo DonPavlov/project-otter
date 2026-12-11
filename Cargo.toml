@@ -1,6 +1,6 @@
 [package]
 name = "otter"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 license = "MIT"
 description = "Cross-platform Rust GUI and CLI manager for SONiX-based optical reading pens"
