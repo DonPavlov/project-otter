@@ -4,7 +4,6 @@ use crate::api::{Client, Media};
 use crate::kondoo;
 use anyhow::Result;
 use std::collections::BTreeMap;
-use std::time::{Duration, SystemTime};
 
 #[derive(Debug, Clone, Default)]
 pub struct Entry {
@@ -28,35 +27,21 @@ impl Entry {
     }
 }
 
-const CATALOG_TTL: Duration = Duration::from_secs(24 * 3600);
-
-/// Tessloff catalog, cached for a day because the medias query is slow.
-async fn tessloff(api: &Client, refresh: bool) -> Result<(BTreeMap<String, i64>, Vec<Media>)> {
-    let path = crate::sync::cache_dir().join("catalog.json");
-    if !refresh && let Ok(md) = std::fs::metadata(&path) {
-        let fresh = md
-            .modified()
-            .ok()
-            .and_then(|m| SystemTime::now().duration_since(m).ok())
-            .map(|a| a < CATALOG_TTL);
-        if fresh == Some(true)
-            && let Ok(v) = serde_json::from_slice(&std::fs::read(&path)?)
-        {
-            return Ok(v);
-        }
-    }
-    let versions = api.versions().await?;
-    let mids: Vec<String> = versions.keys().cloned().collect();
-    let medias = api.medias(&mids).await?;
-    let v = (versions, medias);
-    std::fs::write(&path, serde_json::to_vec(&v)?)?;
-    Ok(v)
+/// Tessloff versions and metadata for every MID, fetched at most once a day.
+pub async fn tessloff(api: &Client, refresh: bool) -> Result<(BTreeMap<String, i64>, Vec<Media>)> {
+    crate::netcache::daily("catalog", refresh, || async {
+        let versions = api.versions().await?;
+        let mids: Vec<String> = versions.keys().cloned().collect();
+        let medias = api.medias(&mids).await?;
+        Ok((versions, medias))
+    })
+    .await
 }
 
 pub async fn build(api: &Client, refresh: bool, with_kondoo: bool) -> Result<Vec<Entry>> {
     let (t, k) = tokio::join!(tessloff(api, refresh), async {
         if with_kondoo {
-            kondoo::catalog(api).await.map(Some)
+            kondoo::catalog(api, refresh).await.map(Some)
         } else {
             Ok(None)
         }

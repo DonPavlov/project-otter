@@ -346,6 +346,7 @@ impl Worker {
                                         &api_c,
                                         no_software,
                                         no_kondoo,
+                                        false,
                                         Some(sink.as_ref()),
                                     )
                                     .await
@@ -491,6 +492,7 @@ impl Worker {
                                             software: false,
                                             force: tess.clone(),
                                             only: Some(tess),
+                                            refresh: false,
                                         };
                                         let pl = sync::plan(&p, &api_c, &popts).await;
                                         match pl {
@@ -651,7 +653,7 @@ impl Worker {
                                 let res = async {
                                     let p = Pen::open(pen)?;
                                     let books = p.books()?;
-                                    let items = kondoo::catalog(&api_c).await?;
+                                    let items = kondoo::catalog(&api_c, false).await?;
                                     let mut rows = vec![];
                                     for it in items {
                                         if sink.is_cancelled() {

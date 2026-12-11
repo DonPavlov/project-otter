@@ -5,20 +5,21 @@ use crate::api::Client;
 use crate::pen::{Pen, human, mid5};
 use crate::progress::{Phase, ProgressSink, TaskId, url_host};
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
 pub const PAGE: &str = "https://kondoo-verlag.de/download-bookii/";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub name: String,
     pub crc: u32,
     pub size: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Item {
     pub mid: String,
     pub title: String,
@@ -241,7 +242,12 @@ pub async fn inspect(api: &Client, url: &str, mid: &str, title: &str) -> Result<
     })
 }
 
-pub async fn catalog(api: &Client) -> Result<Vec<Item>> {
+/// Kondoo's zips with their member sizes and CRCs, read from the site at most once a day.
+pub async fn catalog(api: &Client, refresh: bool) -> Result<Vec<Item>> {
+    crate::netcache::daily("kondoo", refresh, || fetch_catalog(api)).await
+}
+
+async fn fetch_catalog(api: &Client) -> Result<Vec<Item>> {
     let links = scrape(api).await?;
     let res =
         futures_util::future::join_all(links.iter().map(|(u, m, t)| inspect(api, u, m, t))).await;
@@ -426,6 +432,7 @@ pub async fn install(
                 if let Some(exp) = expected_entries.iter().find(|e| e.name == base)
                     && (actual_crc != exp.crc || written != exp.size)
                 {
+                    crate::netcache::invalidate("kondoo");
                     bail!(
                         "CRC/size mismatch for {base}: got crc={actual_crc:08x} len={written}, expected {:08x}/{}",
                         exp.crc,

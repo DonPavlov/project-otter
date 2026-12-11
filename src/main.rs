@@ -7,6 +7,7 @@ mod diag;
 mod gui;
 mod index;
 mod kondoo;
+mod netcache;
 mod pen;
 mod progress;
 mod recordings;
@@ -66,7 +67,7 @@ enum Cmd {
     /// Combined catalog of both sources; filter with a search text.
     Catalog {
         query: Vec<String>,
-        /// Re-download the Tessloff catalog instead of using the 24 h cache.
+        /// Ask Tessloff and Kondoo now instead of using the 24 h cache.
         #[arg(long)]
         refresh: bool,
         /// Only Kondoo books.
@@ -163,6 +164,9 @@ struct SyncOpts {
     /// Keep downloaded files in ~/.cache/otter.
     #[arg(long)]
     keep_cache: bool,
+    /// Ask Tessloff and Kondoo now instead of using today's cached listings.
+    #[arg(long)]
+    refresh: bool,
 }
 
 fn open_pen(p: &Option<PathBuf>) -> Result<Pen> {
@@ -366,11 +370,11 @@ async fn run_cli(pen_arg: Option<PathBuf>, connections: usize, cmd: Cmd) -> Resu
         }
         Cmd::Check { o } => {
             let pen = open_pen(&pen_arg)?;
-            print_full(&sync::full_plan(&pen, &api, o.no_software, o.no_kondoo, None).await?);
+            print_full(&sync::full_plan(&pen, &api, o.no_software, o.no_kondoo, o.refresh, None).await?);
         }
         Cmd::Sync { o, dry_run } => {
             let pen = open_pen(&pen_arg)?;
-            let p = sync::full_plan(&pen, &api, o.no_software, o.no_kondoo, None).await?;
+            let p = sync::full_plan(&pen, &api, o.no_software, o.no_kondoo, o.refresh, None).await?;
             print_full(&p);
             if dry_run || p.total_jobs() == 0 {
                 return Ok(());
@@ -472,6 +476,7 @@ async fn run_cli(pen_arg: Option<PathBuf>, connections: usize, cmd: Cmd) -> Resu
                 software: false,
                 force: tess.clone(),
                 only: Some(tess),
+                refresh: false,
             };
             let plan = if popts.force.is_empty() {
                 sync::Plan::default()
@@ -533,7 +538,7 @@ async fn run_cli(pen_arg: Option<PathBuf>, connections: usize, cmd: Cmd) -> Resu
         Cmd::Verify => {
             let pen = open_pen(&pen_arg)?;
             let books = pen.books()?;
-            for it in kondoo::catalog(&api).await? {
+            for it in kondoo::catalog(&api, false).await? {
                 if books.iter().any(|b| b.mid == it.mid) {
                     let st = kondoo::status(&pen, &it, true, Some(sink.as_ref()))?;
                     println!(

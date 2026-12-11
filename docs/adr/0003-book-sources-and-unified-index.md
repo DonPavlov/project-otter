@@ -18,7 +18,7 @@ Status: accepted
 ## Decision
 `index::build` merges both sources by MID into one unified catalog (`otter catalog`, GUI Catalog tab,
 and `otter add`). Each entry records which sources carry it. The catalog is cached for 24 h in
-`~/.cache/otter/catalog.json`.
+`~/.cache/otter/catalog.json`; see ADR 0013 for all server caching.
 
 ## Extending
 A new source must supply: a list of `(MID, title, publisher)`, a way to learn exact `.kii` size

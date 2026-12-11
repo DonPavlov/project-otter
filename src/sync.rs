@@ -114,6 +114,8 @@ pub struct PlanOpts {
     pub software: bool,
     pub force: BTreeSet<String>,
     pub only: Option<BTreeSet<String>>,
+    /// Ask the servers now instead of using today's cached listings.
+    pub refresh: bool,
 }
 
 /// Decides whether a Tessloff book needs a download/update (ADR 0004).
@@ -166,8 +168,7 @@ pub fn decide_book_update(
 pub async fn plan(pen: &Pen, api: &Client, o: &PlanOpts) -> Result<Plan> {
     let books = pen.books()?;
     let tbd = pen.tbd();
-    let versions = api
-        .versions()
+    let (versions, all) = crate::index::tessloff(api, o.refresh)
         .await
         .context("fetching version list from media server")?;
 
@@ -190,25 +191,47 @@ pub async fn plan(pen: &Pen, api: &Client, o: &PlanOpts) -> Result<Plan> {
             local.map(|b| b.title()).unwrap_or("(requested by pen)")
         ));
     }
-    let medias: BTreeMap<String, Media> = api
-        .medias(&known)
-        .await?
+    let medias: BTreeMap<String, Media> = all
         .into_iter()
         .map(|m| (m.mid5(), m))
+        .filter(|(m, _)| known.contains(m))
         .collect();
 
+    // `.kii` sizes by URL; the URL carries the version, so a known size never changes.
+    let sizes_path = cache_dir().join("kii_sizes.json");
+    let mut sizes: BTreeMap<String, u64> = std::fs::read(&sizes_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
     let heads = futures_util::future::join_all(known.iter().filter_map(|mid| {
         let m = medias.get(mid)?;
         let v = versions[mid];
         let url = m.kii_url(v);
         let api = api.clone();
         let mid = mid.clone();
-        Some(async move { (mid, api.remote_len(&url).await) })
+        let known_len = sizes.get(&url).copied();
+        Some(async move {
+            let r = match known_len {
+                Some(n) => Ok(Some(n)),
+                None => api.remote_len(&url).await,
+            };
+            (mid, url, r)
+        })
     }))
     .await;
+    // A cached version that has vanished from the server means the listing is out of date.
+    if heads.iter().any(|(_, _, r)| matches!(r, Ok(None))) {
+        crate::netcache::invalidate("catalog");
+    }
+    for (_, url, r) in &heads {
+        if let Ok(Some(n)) = r {
+            sizes.insert(url.clone(), *n);
+        }
+    }
+    let _ = std::fs::write(&sizes_path, serde_json::to_vec(&sizes)?);
     let remote: BTreeMap<String, Option<u64>> = heads
         .into_iter()
-        .map(|(m, r)| (m, r.ok().flatten()))
+        .map(|(m, _, r)| (m, r.ok().flatten()))
         .collect();
 
     let mut jobs = vec![];
@@ -265,7 +288,11 @@ pub async fn plan(pen: &Pen, api: &Client, o: &PlanOpts) -> Result<Plan> {
             ("firmware", "firmwareVersion", "firmwareV", "bin"),
         ] {
             let local = s.int(key).unwrap_or(0);
-            match api.software_version(kind).await {
+            let version = crate::netcache::daily(&format!("software_{kind}"), o.refresh, || {
+                api.software_version(kind)
+            })
+            .await;
+            match version {
                 Ok(remote) if remote > local => {
                     let file = format!("{name}{remote}.{ext}");
                     let dest = pen.config_dir().join(&file);
@@ -310,11 +337,30 @@ pub fn newer_than(last_modified: &str, t: Option<std::time::SystemTime>) -> bool
     lm.with_timezone(&chrono::Utc) > t
 }
 
+/// The pen asks (TBD.TXT) for a book neither cached listing has yet, so the listings are old.
+async fn pen_wants_unlisted(pen: &Pen, api: &Client, no_kondoo: bool) -> bool {
+    let tbd = pen.tbd();
+    if tbd.is_empty() {
+        return false;
+    }
+    let tess = crate::index::tessloff(api, false).await.ok();
+    let kon = if no_kondoo {
+        None
+    } else {
+        kondoo::catalog(api, false).await.ok()
+    };
+    tbd.iter().any(|m| {
+        !tess.as_ref().is_some_and(|(v, _)| v.contains_key(m))
+            && !kon.as_ref().is_some_and(|k| k.iter().any(|i| &i.mid == m))
+    })
+}
+
 pub async fn full_plan(
     pen: &Pen,
     api: &Client,
     no_software: bool,
     no_kondoo: bool,
+    refresh: bool,
     sink: Option<&dyn ProgressSink>,
 ) -> Result<FullPlan> {
     let task = sink.map(|s| {
@@ -325,16 +371,18 @@ pub async fn full_plan(
             Some("bookii-medienservice.de / kondoo-verlag.de".into()),
         )
     });
+    let refresh = refresh || pen_wants_unlisted(pen, api, no_kondoo).await;
     let popts = PlanOpts {
         software: !no_software,
         force: BTreeSet::new(),
         only: None,
+        refresh,
     };
     let (tess, kitems) = tokio::join!(plan(pen, api, &popts), async {
         if no_kondoo {
             Ok(vec![])
         } else {
-            kondoo::catalog(api).await
+            kondoo::catalog(api, refresh).await
         }
     });
     let mut tess = match tess {

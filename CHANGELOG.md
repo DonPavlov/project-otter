@@ -2,6 +2,11 @@
 
 All notable changes to Project Otter. Versions follow [semantic versioning](https://semver.org).
 
+## Unreleased
+
+### Changed
+- Otter asks Tessloff and Kondoo for their book lists at most once a day; checking for updates on every pen connect now uses that list. **Refresh** in the catalog (CLI: `--refresh` on `catalog`, `check`, `sync`) asks right away.
+
 ## 0.2.4 (2026-12-11)
 
 ### New
