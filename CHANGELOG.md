@@ -5,34 +5,33 @@ All notable changes to Project Otter. Versions follow [semantic versioning](http
 ## 0.2.7 (2026-12-11)
 
 ### Fixed
-- Windows: **Restart Project Otter** after an update starts the new version again (it only renamed the old file); "Open folder" and links work again too. Updating from 0.2.6 still needs one restart by hand.
+- Windows: after an update, **Restart Project Otter** opens the new version again.
+- Windows: "Open folder" and links work again.
+
+Coming from 0.2.6: close Otter once by hand after the update and start it again.
 
 ## 0.2.6 (2026-12-11)
 
-### Changed
-- Recordings are backed up automatically when the pen is connected, without asking; nothing in the backup is ever overwritten or deleted. Turn it off under Music & Audio.
-- If the backup folder is missing (e.g. its drive is not connected), Otter says so once in the pen card instead of starting a second backup elsewhere.
-- **Restore deleted from pen** in Music & Audio puts back recordings that were deleted on the pen; Otter never asks about it on its own. `otter recordings list` shows them too.
-- Windows and macOS recognise each pen by its volume serial, so backups of several pens no longer mix.
-- `otter info` uses today's cached server versions and no longer waits on an unreachable server.
-- macOS: the pen stays read-only while idle and is writable only while Otter writes, as on Linux, so Windows no longer asks to repair it after it was used on a Mac.
-- The Windows binary is built on Linux (MinGW); macOS (Intel) binaries are added to a release on request.
+### New
+- Your pen's recordings are backed up by themselves whenever the pen is plugged in. Nothing in the backup is ever deleted or overwritten. You can turn this off under Music & Audio.
+- Recordings deleted on the pen by mistake can be put back with **Restore deleted from pen** under Music & Audio.
+- If the backup folder can't be found (for example, its drive isn't plugged in), Otter tells you instead of starting a second backup somewhere else.
 
 ### Fixed
-- An interrupted download continues where it stopped after Otter is restarted, instead of starting over.
-- Updater: a Linux or Windows computer with an ARM processor no longer downloads the x86_64 binary it cannot run.
-- Otter asks Tessloff and Kondoo for their book lists at most once a day, also when a book is missing or the server fails (it then keeps the last list); **Refresh** still asks right away.
-- If no Kondoo download can be read, the last Kondoo list is kept instead of an empty one.
-- Linux: Otter no longer switches a pen to read-only while another Otter window or command is writing to it.
+- Mac: the pen can be unplugged safely at any time, so Windows no longer asks to repair it afterwards.
+- A download that was interrupted carries on where it stopped, even after Otter was closed.
+- Otter asks the publishers for their book lists only once a day. Press **Refresh** in the catalog to ask right away.
+- Backups of several pens no longer get mixed up on Windows and Mac.
+- Pen info shows up at once, even without internet.
 
 ## 0.2.5 (2026-12-11)
 
 ### Fixed
-- Windows: Otter opens its window on machines without a graphics driver (e.g. VirtualBox); the DirectX 12 renderer was missing from the build.
-- Linux: a pen the desktop mounted writable is switched to read-only after a check, so Windows no longer asks to repair it after it was used on Linux.
+- Windows: Otter opens on computers without a graphics card driver (for example, a virtual machine).
+- Linux: the pen can be unplugged safely at any time, so Windows no longer asks to repair it afterwards.
 
 ### Changed
-- Otter asks Tessloff and Kondoo for their book lists at most once a day; checking for updates on every pen connect now uses that list. **Refresh** in the catalog (CLI: `--refresh` on `catalog`, `check`, `sync`) asks right away.
+- Otter asks the publishers for their book lists only once a day. Press **Refresh** in the catalog to ask right away.
 
 ## 0.2.4 (2026-12-11)
 
