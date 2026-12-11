@@ -1,0 +1,2725 @@
+mod theme;
+mod worker;
+
+use crate::index;
+use crate::pen::{Book, human};
+use crate::progress::{LogLevel, Phase, ProgressEvent, TaskId};
+use crate::sync::FullPlan;
+use crate::updater::{APP_VERSION, AppConfig, UpdateInfo};
+use eframe::egui;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use theme::{Palette, apply_theme, card_frame, pill, primary_button};
+use worker::{Command, PenSnapshot, ServerVersions, Worker, WorkerMsg};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    OnPen,
+    Catalog,
+    Transfers,
+    Music,
+    Device,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PenPresenceFilter {
+    All,
+    NotOnPen,
+    OnPen,
+}
+
+struct TaskState {
+    label: String,
+    phase: Phase,
+    pos: u64,
+    total: u64,
+    started: Instant,
+    samples: VecDeque<(Instant, u64)>,
+    finished: Option<(bool, String, Duration)>,
+}
+
+impl TaskState {
+    fn speed_bps(&self) -> f64 {
+        if self.samples.len() < 2 {
+            return 0.0;
+        }
+        let (t0, b0) = self.samples.front().copied().unwrap();
+        let (t1, b1) = self.samples.back().copied().unwrap();
+        let dt = t1.duration_since(t0).as_secs_f64();
+        if dt <= 0.05 || b1 < b0 {
+            0.0
+        } else {
+            (b1 - b0) as f64 / dt
+        }
+    }
+
+    fn eta_secs(&self) -> Option<u64> {
+        let speed = self.speed_bps();
+        if speed < 1.0 || self.total == 0 || self.pos >= self.total {
+            return None;
+        }
+        Some(((self.total - self.pos) as f64 / speed) as u64)
+    }
+}
+
+struct LogLine {
+    time: String,
+    level: LogLevel,
+    text: String,
+}
+
+const OTTER_ICON_PNG: &[u8] = include_bytes!("../../assets/otter-icon-128.png");
+
+fn load_window_icon() -> Option<Arc<egui::IconData>> {
+    let img = image::load_from_memory(OTTER_ICON_PNG).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(Arc::new(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    }))
+}
+
+pub fn run(
+    initial_pen: Option<PathBuf>,
+    connections_override: Option<usize>,
+) -> anyhow::Result<()> {
+    let mut cfg = AppConfig::load();
+    if let Some(c) = connections_override {
+        cfg.connections = c.clamp(1, 16);
+    }
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Project Otter")
+        .with_inner_size([1280.0, 820.0])
+        .with_min_inner_size([960.0, 640.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Project Otter",
+        options,
+        Box::new(move |cc| Ok(Box::new(OtterApp::new(cc, cfg, initial_pen)))),
+    )
+    .map_err(|e| anyhow::anyhow!("GUI error: {e}"))
+}
+
+struct OtterApp {
+    cfg: AppConfig,
+    dark_mode: bool,
+    tab: Tab,
+    worker: Worker,
+
+    pen_override: Option<PathBuf>,
+    pen: Option<PenSnapshot>,
+    pen_error: Option<String>,
+    last_pen_poll: Instant,
+    auto_synced_root: Option<PathBuf>,
+    server_versions: ServerVersions,
+
+    catalog: Vec<index::Entry>,
+    catalog_loading: bool,
+    catalog_error: Option<String>,
+    catalog_query: String,
+    cat_show_kondoo: bool,
+    cat_show_tessloff: bool,
+    cat_publisher: String,
+    cat_presence: PenPresenceFilter,
+    grid_view: bool,
+
+    pen_query: String,
+    pen_type_filter: String,
+    /// Inline delete confirmation keyed by MID (works cleanly inside scroll views).
+    confirm_delete_mid: Option<String>,
+    confirm_delete_music: Option<PathBuf>,
+
+    plan: Option<FullPlan>,
+    plan_loading: bool,
+    plan_error: Option<String>,
+    pending_auto_sync: bool,
+    transfer_in_flight: bool,
+
+    tasks: BTreeMap<TaskId, TaskState>,
+    logs: VecDeque<LogLine>,
+    banner: Option<(bool, String, Instant)>,
+    verify_rows: Vec<(String, String, String)>,
+
+    covers: HashMap<String, egui::TextureHandle>,
+    covers_requested: HashSet<String>,
+    logo_tex: Option<egui::TextureHandle>,
+
+    app_update: Option<UpdateInfo>,
+    app_update_status: Option<String>,
+    app_updated_path: Option<PathBuf>,
+
+    #[cfg(feature = "ble")]
+    ble_running: bool,
+    #[cfg(feature = "ble")]
+    ble_status: String,
+    #[cfg(feature = "ble")]
+    ble_name_filter: String,
+    #[cfg(feature = "ble")]
+    ble_auto_open: bool,
+    #[cfg(feature = "ble")]
+    ble_events: VecDeque<(String, Option<String>, bool)>,
+}
+
+impl OtterApp {
+    fn new(cc: &eframe::CreationContext<'_>, cfg: AppConfig, initial_pen: Option<PathBuf>) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+        let worker = Worker::spawn(&cfg, wake);
+
+        let _ = worker.cmd_tx.send(Command::ScanPen(initial_pen.clone()));
+        let _ = worker.cmd_tx.send(Command::LoadCatalog {
+            refresh: false,
+            with_kondoo: cfg.include_kondoo,
+        });
+        if cfg.auto_check_app_update && !cfg.update_url.trim().is_empty() {
+            let _ = worker.cmd_tx.send(Command::CheckAppUpdate {
+                url: cfg.update_url.clone(),
+            });
+        }
+
+        let logo_tex = image::load_from_memory(OTTER_ICON_PNG).ok().map(|img| {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let ci = egui::ColorImage::from_rgba_unmultiplied(size, &rgba.into_raw());
+            cc.egui_ctx
+                .load_texture("otter_logo", ci, egui::TextureOptions::LINEAR)
+        });
+
+        Self {
+            cfg,
+            dark_mode: true,
+            tab: Tab::OnPen,
+            worker,
+            pen_override: initial_pen,
+            pen: None,
+            pen_error: None,
+            last_pen_poll: Instant::now(),
+            auto_synced_root: None,
+            server_versions: ServerVersions {
+                firmware: None,
+                image: None,
+            },
+            catalog: vec![],
+            catalog_loading: true,
+            catalog_error: None,
+            catalog_query: String::new(),
+            cat_show_kondoo: true,
+            cat_show_tessloff: true,
+            cat_publisher: "All".into(),
+            cat_presence: PenPresenceFilter::All,
+            grid_view: true,
+            pen_query: String::new(),
+            pen_type_filter: "All".into(),
+            confirm_delete_mid: None,
+            confirm_delete_music: None,
+            plan: None,
+            plan_loading: false,
+            plan_error: None,
+            pending_auto_sync: false,
+            transfer_in_flight: false,
+            tasks: BTreeMap::new(),
+            logs: VecDeque::new(),
+            banner: None,
+            verify_rows: vec![],
+            covers: HashMap::new(),
+            covers_requested: HashSet::new(),
+            logo_tex,
+            app_update: None,
+            app_update_status: None,
+            app_updated_path: None,
+            #[cfg(feature = "ble")]
+            ble_running: false,
+            #[cfg(feature = "ble")]
+            ble_status: "Idle".into(),
+            #[cfg(feature = "ble")]
+            ble_name_filter: String::new(),
+            #[cfg(feature = "ble")]
+            ble_auto_open: true,
+            #[cfg(feature = "ble")]
+            ble_events: VecDeque::new(),
+        }
+    }
+
+    fn resolve_mid_label(&self, mid: &str) -> String {
+        if let Some(e) = self.catalog.iter().find(|e| e.mid == mid) {
+            return format!("{} ({mid})", e.title);
+        }
+        if let Some(pl) = &self.plan {
+            if let Some(j) = pl
+                .tess
+                .jobs
+                .iter()
+                .find(|j| j.tbd_mid.as_deref() == Some(mid))
+            {
+                return j.label.clone();
+            }
+            if let Some((it, _)) = pl.kondoo.iter().find(|(it, _)| it.mid == mid) {
+                return format!("{} ({mid})", it.title);
+            }
+        }
+        format!("Book #{mid}")
+    }
+
+    fn plan_summary_lines(&self) -> Vec<String> {
+        let Some(pl) = &self.plan else { return vec![] };
+        let mut lines = vec![];
+        for j in &pl.tess.jobs {
+            lines.push(format!("{} ({}) - {}", j.label, human(j.size), j.reason));
+        }
+        for (it, why) in &pl.kondoo {
+            lines.push(format!(
+                "{} {} ({}) - {why}",
+                it.mid,
+                it.title,
+                human(it.zip_len)
+            ));
+        }
+        lines
+    }
+
+    fn push_log(&mut self, level: LogLevel, text: impl Into<String>) {
+        let time = chrono::Local::now().format("%H:%M:%S").to_string();
+        self.logs.push_back(LogLine {
+            time,
+            level,
+            text: text.into(),
+        });
+        while self.logs.len() > 300 {
+            self.logs.pop_front();
+        }
+    }
+
+    fn has_active_tasks(&self) -> bool {
+        self.transfer_in_flight || self.tasks.values().any(|t| t.finished.is_none())
+    }
+
+    fn request_cover(&mut self, key: &str, local_path: Option<PathBuf>, url: Option<String>) {
+        if self.covers.contains_key(key) || self.covers_requested.contains(key) {
+            return;
+        }
+        if local_path.is_none() && url.is_none() {
+            return;
+        }
+        self.covers_requested.insert(key.to_string());
+        let _ = self.worker.cmd_tx.send(Command::LoadCover {
+            key: key.to_string(),
+            local_path,
+            url,
+        });
+    }
+
+    fn trigger_check_updates(&mut self, auto_run: bool) {
+        let Some(pen) = &self.pen else { return };
+        self.plan_loading = true;
+        self.plan_error = None;
+        self.pending_auto_sync = auto_run;
+        let _ = self.worker.cmd_tx.send(Command::CheckUpdates {
+            pen: pen.root.clone(),
+            no_software: !self.cfg.include_software_updates,
+            no_kondoo: !self.cfg.include_kondoo,
+        });
+    }
+
+    fn trigger_run_plan(&mut self) {
+        if self.transfer_in_flight {
+            return;
+        }
+        let (Some(pen), Some(plan)) = (&self.pen, self.plan.clone()) else {
+            return;
+        };
+        if plan.total_jobs() == 0 {
+            self.banner = Some((
+                true,
+                "Everything on the pen is already up to date.".into(),
+                Instant::now(),
+            ));
+            return;
+        }
+        self.transfer_in_flight = true;
+        self.tab = Tab::Transfers;
+        let _ = self.worker.cmd_tx.send(Command::RunSync {
+            pen: pen.root.clone(),
+            plan,
+            parallel: self.cfg.parallel,
+            keep_cache: self.cfg.keep_cache,
+        });
+    }
+
+    fn dispatch_catalog_install(
+        &mut self,
+        pen_root: PathBuf,
+        entries: Vec<index::Entry>,
+        prefer_kondoo: Option<bool>,
+    ) {
+        if self.transfer_in_flight {
+            return;
+        }
+        self.transfer_in_flight = true;
+        self.tab = Tab::Transfers;
+        let _ = self.worker.cmd_tx.send(Command::InstallFromCatalog {
+            pen: pen_root,
+            entries,
+            prefer_kondoo,
+            parallel: self.cfg.parallel,
+            keep_cache: self.cfg.keep_cache,
+        });
+    }
+
+    /// Immediately cancels any active download/copy for `book.mid`, removes it optimistically from UI, and deletes files.
+    fn execute_delete_book(&mut self, pen_root: PathBuf, book: Book) {
+        self.worker
+            .cancelled_mids
+            .lock()
+            .unwrap()
+            .insert(book.mid.clone());
+        if let Some(p) = &mut self.pen {
+            p.books.retain(|b| b.mid != book.mid);
+            p.tbd.retain(|m| m != &book.mid);
+        }
+        if let Some(pl) = &mut self.plan {
+            pl.tess
+                .jobs
+                .retain(|j| j.tbd_mid.as_deref() != Some(book.mid.as_str()));
+            pl.kondoo.retain(|(it, _)| it.mid != book.mid);
+        }
+        self.confirm_delete_mid = None;
+        self.banner = Some((
+            true,
+            format!(
+                "Deleting {} ({}) and stopping any active transfer…",
+                book.title(),
+                book.mid
+            ),
+            Instant::now(),
+        ));
+        let _ = self.worker.cmd_tx.send(Command::DeleteBook {
+            pen: pen_root,
+            book,
+        });
+    }
+
+    fn poll_messages(&mut self, ctx: &egui::Context) {
+        while let Ok(msg) = self.worker.msg_rx.try_recv() {
+            match msg {
+                WorkerMsg::PenScanned(res) => match res {
+                    Ok(Some(snap)) => {
+                        let new_root = self.pen.as_ref().map(|p| &p.root) != Some(&snap.root);
+                        let root = snap.root.clone();
+                        self.pen = Some(snap);
+                        self.pen_error = None;
+                        if new_root {
+                            self.push_log(
+                                LogLevel::Info,
+                                format!("Pen connected at {}", root.display()),
+                            );
+                            if self.cfg.auto_sync_on_connect
+                                && self.auto_synced_root.as_ref() != Some(&root)
+                            {
+                                self.auto_synced_root = Some(root);
+                                self.trigger_check_updates(true);
+                            } else {
+                                self.trigger_check_updates(false);
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        if self.pen.is_some() {
+                            self.push_log(LogLevel::Warn, "Pen disconnected");
+                        }
+                        self.pen = None;
+                        self.plan = None;
+                        self.auto_synced_root = None;
+                    }
+                    Err(e) => {
+                        self.pen = None;
+                        self.pen_error = Some(e);
+                    }
+                },
+                WorkerMsg::ServerVersions(v) => self.server_versions = v,
+                WorkerMsg::CatalogLoaded(res) => {
+                    self.catalog_loading = false;
+                    match res {
+                        Ok(entries) => {
+                            self.push_log(
+                                LogLevel::Info,
+                                format!("Catalog ready: {} titles", entries.len()),
+                            );
+                            self.catalog = entries;
+                            self.catalog_error = None;
+                        }
+                        Err(e) => {
+                            self.push_log(LogLevel::Error, format!("Catalog failed: {e}"));
+                            self.catalog_error = Some(e);
+                        }
+                    }
+                }
+                WorkerMsg::PlanReady(res) => {
+                    self.plan_loading = false;
+                    match res {
+                        Ok(plan) => {
+                            let n = plan.total_jobs();
+                            self.push_log(
+                                LogLevel::Info,
+                                format!(
+                                    "Update check complete: {n} pending ({})",
+                                    human(plan.total_bytes())
+                                ),
+                            );
+                            let auto = self.pending_auto_sync;
+                            self.pending_auto_sync = false;
+                            self.plan = Some(plan);
+                            self.plan_error = None;
+                            if auto && n > 0 {
+                                self.trigger_run_plan();
+                            }
+                        }
+                        Err(e) => {
+                            self.pending_auto_sync = false;
+                            self.plan_error = Some(e.clone());
+                            self.push_log(LogLevel::Error, format!("Update check failed: {e}"));
+                        }
+                    }
+                }
+                WorkerMsg::ActionFinished {
+                    title,
+                    ok,
+                    detail,
+                    rescan_pen,
+                } => {
+                    if matches!(
+                        title.as_str(),
+                        "Pen sync" | "Install" | "Add music" | "Import book" | "Import files"
+                    ) {
+                        self.transfer_in_flight = false;
+                    }
+                    self.push_log(
+                        if ok { LogLevel::Info } else { LogLevel::Error },
+                        format!("{title}: {detail}"),
+                    );
+                    self.banner = Some((ok, format!("{title}: {detail}"), Instant::now()));
+                    if rescan_pen {
+                        let _ = self
+                            .worker
+                            .cmd_tx
+                            .send(Command::ScanPen(self.pen_override.clone()));
+                        if self.pen.is_some() && !self.has_active_tasks() {
+                            self.trigger_check_updates(false);
+                        }
+                    }
+                }
+                WorkerMsg::VerifyResults(rows) => {
+                    self.push_log(
+                        LogLevel::Info,
+                        format!("Verified {} Kondoo title(s)", rows.len()),
+                    );
+                    self.verify_rows = rows;
+                }
+                WorkerMsg::CoverReady { key, rgba, size } => {
+                    let img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
+                    let tex =
+                        ctx.load_texture(format!("cover_{key}"), img, egui::TextureOptions::LINEAR);
+                    self.covers.insert(key, tex);
+                }
+                WorkerMsg::AppUpdateChecked(res) => match res {
+                    Ok(info) => {
+                        if info.is_newer {
+                            self.app_update_status = Some(format!(
+                                "Update v{} available (current v{})",
+                                info.latest, info.current
+                            ));
+                            self.push_log(
+                                LogLevel::Info,
+                                format!("App update v{} available", info.latest),
+                            );
+                        } else {
+                            self.app_update_status =
+                                Some(format!("Up to date (v{})", info.current));
+                        }
+                        self.app_update = Some(info);
+                    }
+                    Err(e) => {
+                        self.app_update_status = Some(format!("Check failed: {e}"));
+                        self.push_log(LogLevel::Warn, format!("App update check failed: {e}"));
+                    }
+                },
+                WorkerMsg::AppUpdateApplied(res) => match res {
+                    Ok(path) => {
+                        self.app_updated_path = Some(path.clone());
+                        self.banner = Some((
+                            true,
+                            format!(
+                                "Updated binary at {} - restart to use new version",
+                                path.display()
+                            ),
+                            Instant::now(),
+                        ));
+                    }
+                    Err(e) => {
+                        self.banner =
+                            Some((false, format!("App update failed: {e}"), Instant::now()));
+                    }
+                },
+                WorkerMsg::Progress(ev) => self.handle_progress(ev),
+                #[cfg(feature = "ble")]
+                WorkerMsg::Ble(ev) => match ev {
+                    crate::ble::BleEvent::Status(s) => self.ble_status = s,
+                    crate::ble::BleEvent::Connected(n) => {
+                        self.ble_status = format!("Connected to {n}");
+                        self.push_log(LogLevel::Info, format!("BLE connected: {n}"));
+                    }
+                    crate::ble::BleEvent::Disconnected => {
+                        self.ble_status = if !self.ble_running {
+                            "Stopped".into()
+                        } else {
+                            "Disconnected - scanning...".into()
+                        };
+                    }
+                    crate::ble::BleEvent::Url { url, is_video } => {
+                        let tag = if is_video { "Video" } else { "Link" };
+                        self.ble_events
+                            .push_front((format!("{tag}: {url}"), Some(url), is_video));
+                        while self.ble_events.len() > 50 {
+                            self.ble_events.pop_back();
+                        }
+                    }
+                    crate::ble::BleEvent::BookMid(m) => {
+                        let lbl = self.resolve_mid_label(&m);
+                        self.ble_events
+                            .push_front((format!("Tapped {lbl}"), None, false));
+                    }
+                    crate::ble::BleEvent::Error(e) => {
+                        self.ble_status = format!("Error: {e}");
+                        self.push_log(LogLevel::Error, format!("BLE: {e}"));
+                    }
+                },
+            }
+        }
+    }
+
+    fn handle_progress(&mut self, ev: ProgressEvent) {
+        let now = Instant::now();
+        match ev {
+            ProgressEvent::Start {
+                id,
+                label,
+                total,
+                phase,
+                ..
+            } => {
+                self.tasks.insert(
+                    id,
+                    TaskState {
+                        label,
+                        phase,
+                        pos: 0,
+                        total,
+                        started: now,
+                        samples: VecDeque::from([(now, 0)]),
+                        finished: None,
+                    },
+                );
+            }
+            ProgressEvent::Phase { id, phase } => {
+                if let Some(t) = self.tasks.get_mut(&id) {
+                    t.phase = phase;
+                }
+            }
+            ProgressEvent::Length { id, total } => {
+                if let Some(t) = self.tasks.get_mut(&id) {
+                    t.total = total;
+                }
+            }
+            ProgressEvent::Advance { id, delta } => {
+                if let Some(t) = self.tasks.get_mut(&id) {
+                    t.pos = t.pos.saturating_add(delta);
+                    t.samples.push_back((now, t.pos));
+                    while t
+                        .samples
+                        .front()
+                        .map(|(ts, _)| now.duration_since(*ts) > Duration::from_secs(3))
+                        .unwrap_or(false)
+                    {
+                        t.samples.pop_front();
+                    }
+                }
+            }
+            ProgressEvent::Position { id, pos } => {
+                if let Some(t) = self.tasks.get_mut(&id) {
+                    t.pos = pos;
+                    t.samples.push_back((now, t.pos));
+                }
+            }
+            ProgressEvent::Finish { id, ok, message } => {
+                if let Some(t) = self.tasks.get_mut(&id) {
+                    if ok && t.total > 0 {
+                        t.pos = t.total;
+                    }
+                    let elapsed = now.duration_since(t.started);
+                    t.phase = if ok {
+                        Phase::Done
+                    } else {
+                        Phase::Failed(message.clone())
+                    };
+                    t.finished = Some((ok, message, elapsed));
+                }
+                while self.tasks.len() > 60 {
+                    let first_done = self
+                        .tasks
+                        .iter()
+                        .find(|(_, t)| t.finished.is_some())
+                        .map(|(k, _)| *k);
+                    if let Some(k) = first_done {
+                        self.tasks.remove(&k);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            ProgressEvent::Log { level, message } => self.push_log(level, message),
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if dropped.is_empty() {
+            return;
+        }
+        let Some(pen) = &self.pen else {
+            self.banner = Some((
+                false,
+                "Connect a pen before dropping files.".into(),
+                Instant::now(),
+            ));
+            return;
+        };
+        let mut music = vec![];
+        let mut books = vec![];
+        for p in dropped {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            match ext.as_str() {
+                "mp3" | "wav" => music.push(p),
+                "kii" | "zip" | "png" | "txt" => books.push(p),
+                _ => {}
+            }
+        }
+        if self.has_active_tasks() {
+            return;
+        }
+        if !music.is_empty() && !books.is_empty() {
+            self.transfer_in_flight = true;
+            let _ = self.worker.cmd_tx.send(Command::ImportDropped {
+                pen: pen.root.clone(),
+                music,
+                books,
+            });
+        } else if !music.is_empty() {
+            self.transfer_in_flight = true;
+            let _ = self.worker.cmd_tx.send(Command::AddMusic {
+                pen: pen.root.clone(),
+                files: music,
+            });
+        } else if !books.is_empty() {
+            self.transfer_in_flight = true;
+            let _ = self.worker.cmd_tx.send(Command::ImportLocalBooks {
+                pen: pen.root.clone(),
+                files: books,
+            });
+        }
+    }
+}
+
+impl eframe::App for OtterApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let p = apply_theme(ctx, self.dark_mode);
+        self.poll_messages(ctx);
+        self.handle_dropped_files(ctx);
+
+        if self.has_active_tasks() || self.plan_loading || self.catalog_loading {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        } else {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+        if !self.has_active_tasks() && self.last_pen_poll.elapsed() >= Duration::from_secs(2) {
+            self.last_pen_poll = Instant::now();
+            if self.pen_override.is_none() {
+                let _ = self.worker.cmd_tx.send(Command::PollPen {
+                    current_root: self.pen.as_ref().map(|s| s.root.clone()),
+                });
+            }
+        }
+
+        // Left navigation rail.
+        egui::SidePanel::left("nav_rail")
+            .resizable(false)
+            .exact_width(256.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.rail)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                self.render_sidebar(ui, &p);
+            });
+
+        // Bottom live transfer + stall diagnostic dock whenever active.
+        let active_ids: Vec<TaskId> = self
+            .tasks
+            .iter()
+            .filter(|(_, t)| t.finished.is_none())
+            .map(|(k, _)| *k)
+            .collect();
+        if !active_ids.is_empty() {
+            egui::TopBottomPanel::bottom("transfer_dock")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .inner_margin(egui::Margin::symmetric(18, 12)),
+                )
+                .show(ctx, |ui| {
+                    self.render_transfer_dock(ui, &p, &active_ids);
+                });
+        }
+
+        // Main content area.
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.bg)
+                    .inner_margin(egui::Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                if let Some((ok, msg, at)) = &self.banner.clone()
+                    && at.elapsed() < Duration::from_secs(10)
+                {
+                    let (fg, bg) = if *ok {
+                        (p.success, p.success_soft)
+                    } else {
+                        (p.danger, p.danger_soft)
+                    };
+                    egui::Frame::NONE
+                        .fill(bg)
+                        .stroke(egui::Stroke::new(1.0_f32, fg.linear_multiply(0.5)))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(msg).color(fg).strong())
+                                        .wrap(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Dismiss").clicked() {
+                                            self.banner = None;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+
+                match self.tab {
+                    Tab::OnPen => self.render_on_pen(ui, &p),
+                    Tab::Catalog => self.render_catalog(ui, &p),
+                    Tab::Transfers => self.render_transfers(ui, &p),
+                    Tab::Music => self.render_music(ui, &p),
+                    Tab::Device => self.render_device(ui, &p),
+                }
+            });
+
+        // Drag-and-drop hover overlay.
+        if !ctx.input(|i| i.raw.hovered_files.is_empty()) {
+            let screen = ctx.screen_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("drop_overlay"),
+            ));
+            painter.rect_filled(
+                screen,
+                0.0,
+                egui::Color32::from_rgba_unmultiplied(10, 14, 22, 190),
+            );
+            painter.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop .kii / .zip books or .mp3 / .wav music to copy to pen",
+                egui::FontId::proportional(20.0),
+                p.accent,
+            );
+        }
+    }
+}
+
+impl OtterApp {
+    fn render_sidebar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.horizontal(|ui| {
+            if let Some(tex) = &self.logo_tex {
+                ui.add(
+                    egui::Image::new(tex)
+                        .fit_to_exact_size(egui::vec2(40.0, 40.0))
+                        .corner_radius(8.0),
+                );
+            }
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new("Project Otter")
+                        .size(17.5)
+                        .strong()
+                        .color(p.text),
+                );
+                ui.label(
+                    egui::RichText::new(format!("v{APP_VERSION}"))
+                        .size(11.5)
+                        .color(p.muted),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let lbl = if self.dark_mode { "Light" } else { "Dark" };
+                if ui
+                    .small_button(lbl)
+                    .on_hover_text("Toggle Dark / Light theme")
+                    .clicked()
+                {
+                    self.dark_mode = !self.dark_mode;
+                }
+            });
+        });
+
+        ui.add_space(14.0);
+
+        let book_badge = self.pen.as_ref().map(|s| s.books.len().to_string());
+        let cat_badge = if self.catalog.is_empty() {
+            None
+        } else {
+            Some(self.catalog.len().to_string())
+        };
+        let kondoo_count = self.catalog.iter().filter(|e| e.kondoo.is_some()).count();
+        let kondoo_badge = if kondoo_count == 0 {
+            None
+        } else {
+            Some(kondoo_count.to_string())
+        };
+        let active_n = self.tasks.values().filter(|t| t.finished.is_none()).count();
+        let pending_n = self.plan.as_ref().map(|pl| pl.total_jobs()).unwrap_or(0);
+        let pending_bytes = self.plan.as_ref().map(|pl| pl.total_bytes()).unwrap_or(0);
+        let transfer_badge = if active_n > 0 {
+            Some(format!("{active_n} live"))
+        } else if pending_n > 0 {
+            Some(format!("{pending_n} pending"))
+        } else {
+            None
+        };
+        let audio_badge = self
+            .pen
+            .as_ref()
+            .map(|s| (s.music.len() + s.recordings.len()).to_string())
+            .filter(|v| v != "0");
+        let upd_badge = self
+            .app_update
+            .as_ref()
+            .filter(|u| u.is_newer)
+            .map(|u| format!("v{}", u.latest));
+
+        self.nav_item(ui, p, Tab::OnPen, "On Pen", book_badge.as_deref(), false);
+        self.nav_item(
+            ui,
+            p,
+            Tab::Catalog,
+            "All Catalogs",
+            cat_badge.as_deref(),
+            false,
+        );
+
+        // Quick-jump shortcut straight to Kondoo Verlag catalog.
+        let kondoo_selected =
+            self.tab == Tab::Catalog && self.cat_show_kondoo && !self.cat_show_tessloff;
+        let k_fill = if kondoo_selected {
+            p.kondoo_soft
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let k_stroke = if kondoo_selected {
+            egui::Stroke::new(1.0_f32, p.kondoo.linear_multiply(0.6))
+        } else {
+            egui::Stroke::NONE
+        };
+        let k_resp = egui::Frame::NONE
+            .fill(k_fill)
+            .stroke(k_stroke)
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("  Kondoo Verlag")
+                            .color(if kondoo_selected { p.kondoo } else { p.muted })
+                            .size(13.0)
+                            .strong(),
+                    );
+                    if let Some(b) = &kondoo_badge {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            pill(ui, b, p.kondoo, p.kondoo_soft);
+                        });
+                    }
+                });
+            })
+            .response
+            .interact(egui::Sense::click());
+        if k_resp.clicked() {
+            self.tab = Tab::Catalog;
+            self.cat_show_kondoo = true;
+            self.cat_show_tessloff = false;
+            self.cat_publisher = "All".into();
+        }
+
+        self.nav_item(
+            ui,
+            p,
+            Tab::Transfers,
+            "Transfers",
+            transfer_badge.as_deref(),
+            active_n > 0 || pending_n > 0,
+        );
+        self.nav_item(
+            ui,
+            p,
+            Tab::Music,
+            "Music & Audio",
+            audio_badge.as_deref(),
+            false,
+        );
+        self.nav_item(
+            ui,
+            p,
+            Tab::Device,
+            "Device & Updates",
+            upd_badge.as_deref(),
+            upd_badge.is_some(),
+        );
+
+        // Bottom-pinned pen card, rendered strictly top-down inside!
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            card_frame(p).show(ui, |ui| {
+                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    ui.set_width(ui.available_width());
+                    if let Some(pen) = &self.pen.clone() {
+                        ui.horizontal(|ui| {
+                            pill(ui, "CONNECTED", p.success, p.success_soft);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("Rescan").clicked() {
+                                    let _ = self.worker.cmd_tx.send(Command::ScanPen(self.pen_override.clone()));
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(pen.root.display().to_string())
+                                    .size(11.0)
+                                    .color(p.muted)
+                                    .monospace(),
+                            )
+                            .truncate(),
+                        );
+                        if let Some((total, free)) = pen.space {
+                            let used = total.saturating_sub(free);
+                            let frac = if total > 0 { used as f32 / total as f32 } else { 0.0 };
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_height(6.0)
+                                    .fill(if frac > 0.9 { p.warn } else { p.accent }),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("{} free of {}", human(free), human(total)))
+                                    .size(11.0)
+                                    .color(p.muted),
+                            );
+                        }
+                        let fw = pen.settings.int("firmwareVersion").unwrap_or(0);
+                        let iso = pen.settings.int("ImageVersion").unwrap_or(0);
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let fw_new = self.server_versions.firmware.map(|r| r > fw).unwrap_or(false);
+                            let iso_new = self.server_versions.image.map(|r| r > iso).unwrap_or(false);
+                            pill(
+                                ui,
+                                &format!("FW v{fw}"),
+                                if fw_new { p.warn } else { p.muted },
+                                if fw_new { p.warn_soft } else { p.surface_alt },
+                            );
+                            pill(
+                                ui,
+                                &format!("ISO v{iso}"),
+                                if iso_new { p.warn } else { p.muted },
+                                if iso_new { p.warn_soft } else { p.surface_alt },
+                            );
+                        });
+                        ui.add_space(8.0);
+                        let summary_lines = self.plan_summary_lines();
+                        if pending_n > 0 {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "{pending_n} pending ({}):",
+                                        human(pending_bytes)
+                                    ))
+                                    .size(11.0)
+                                    .color(p.accent)
+                                    .strong(),
+                                )
+                                .wrap(),
+                            );
+                            for line in summary_lines.iter().take(2) {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(format!("- {line}")).size(10.5).color(p.muted))
+                                        .truncate(),
+                                );
+                            }
+                            if summary_lines.len() > 2 {
+                                ui.label(
+                                    egui::RichText::new(format!("  +{} more (see Transfers)", summary_lines.len() - 2))
+                                        .size(10.5)
+                                        .color(p.muted),
+                                );
+                            }
+                            ui.add_space(4.0);
+                        }
+                        let btn_label = if pending_n > 0 {
+                            format!("Review {pending_n} Pending")
+                        } else if self.plan_loading {
+                            "Checking updates...".into()
+                        } else {
+                            "Check for Updates".into()
+                        };
+                        let resp = ui
+                            .add_enabled(
+                                !self.has_active_tasks() && !self.plan_loading,
+                                primary_button(p, &btn_label).min_size(egui::vec2(ui.available_width(), 32.0)),
+                            )
+                            .on_hover_text(if summary_lines.is_empty() {
+                                "Check Tessloff & Kondoo servers for missing or updated books and firmware".into()
+                            } else {
+                                summary_lines.join("\n")
+                            });
+                        if resp.clicked() {
+                            if pending_n > 0 {
+                                self.tab = Tab::Transfers;
+                            } else {
+                                self.trigger_check_updates(false);
+                            }
+                        }
+                    } else {
+                        pill(ui, "NO PEN", p.warn, p.warn_soft);
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("Plug in your pen via USB or choose a mount folder.")
+                                    .size(11.5)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                        if let Some(err) = &self.pen_error {
+                            ui.add(egui::Label::new(egui::RichText::new(err).size(11.0).color(p.danger)).wrap());
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Folder...").clicked()
+                            && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                        {
+                            self.pen_override = Some(dir.clone());
+                            let _ = self.worker.cmd_tx.send(Command::ScanPen(Some(dir)));
+                        }
+                        if self.pen_override.is_some() && ui.small_button("Auto").clicked() {
+                            self.pen_override = None;
+                            let _ = self.worker.cmd_tx.send(Command::ScanPen(None));
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    fn nav_item(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        tab: Tab,
+        label: &str,
+        badge: Option<&str>,
+        highlight: bool,
+    ) {
+        let selected = self.tab == tab
+            && !(tab == Tab::Catalog && self.cat_show_kondoo && !self.cat_show_tessloff);
+        let fill = if selected {
+            p.accent_soft
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let stroke = if selected {
+            egui::Stroke::new(1.0_f32, p.accent.linear_multiply(0.5))
+        } else {
+            egui::Stroke::NONE
+        };
+        let resp = egui::Frame::NONE
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let color = if selected { p.accent } else { p.text };
+                    ui.label(egui::RichText::new(label).color(color).size(13.5).strong());
+                    if let Some(b) = badge {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (fg, bg) = if highlight {
+                                (p.accent, p.accent_soft)
+                            } else {
+                                (p.muted, p.surface_alt)
+                            };
+                            pill(ui, b, fg, bg);
+                        });
+                    }
+                });
+            })
+            .response
+            .interact(egui::Sense::click());
+        if resp.clicked() {
+            if tab == Tab::Catalog {
+                self.cat_show_kondoo = true;
+                self.cat_show_tessloff = true;
+            }
+            self.tab = tab;
+        }
+    }
+
+    fn render_transfer_dock(&mut self, ui: &mut egui::Ui, p: &Palette, active_ids: &[TaskId]) {
+        let mut total_bytes: u64 = 0;
+        let mut done_bytes: u64 = 0;
+        let mut combined_speed = 0.0;
+        for id in active_ids {
+            if let Some(t) = self.tasks.get(id) {
+                total_bytes += t.total;
+                done_bytes += t.pos.min(t.total.max(t.pos));
+                combined_speed += t.speed_bps();
+            }
+        }
+        ui.horizontal(|ui| {
+            let lead = self.tasks.get(&active_ids[0]);
+            let title = if active_ids.len() == 1 {
+                lead.map(|t| t.label.as_str())
+                    .unwrap_or("Working...")
+                    .to_string()
+            } else {
+                format!(
+                    "{} active tasks - {}",
+                    active_ids.len(),
+                    lead.map(|t| t.label.as_str()).unwrap_or("")
+                )
+            };
+            ui.label(egui::RichText::new(title).strong().color(p.text));
+            if let Some(t) = lead {
+                let is_flush = matches!(t.phase, Phase::FlushingFlash | Phase::Retrying { .. });
+                pill(
+                    ui,
+                    &t.phase.short_label(),
+                    if is_flush { p.warn } else { p.accent },
+                    if is_flush { p.warn_soft } else { p.accent_soft },
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button(egui::RichText::new("Cancel All").color(p.danger))
+                    .clicked()
+                {
+                    self.worker.cancel_active();
+                }
+                if ui.button("Details").clicked() {
+                    self.tab = Tab::Transfers;
+                }
+                if combined_speed > 0.0 {
+                    ui.label(
+                        egui::RichText::new(format!("{}/s", human(combined_speed as u64)))
+                            .color(p.muted)
+                            .monospace(),
+                    );
+                }
+                if total_bytes > 0 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} / {}",
+                            human(done_bytes),
+                            human(total_bytes)
+                        ))
+                        .color(p.muted)
+                        .monospace(),
+                    );
+                }
+            });
+        });
+
+        ui.add_space(6.0);
+        if total_bytes > 0 {
+            let frac = (done_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0);
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .desired_height(8.0)
+                    .fill(p.accent)
+                    .show_percentage(),
+            );
+        } else {
+            ui.add(
+                egui::ProgressBar::new(0.0)
+                    .desired_height(6.0)
+                    .animate(true)
+                    .fill(p.accent),
+            );
+        }
+    }
+
+    fn render_on_pen(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let Some(pen) = self.pen.clone() else {
+            ui.centered_and_justified(|ui| {
+                card_frame(p).show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.label(egui::RichText::new("No Pen Connected").size(20.0).strong());
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Plug your pen into USB - it will appear here automatically.",
+                            )
+                            .color(p.muted),
+                        );
+                        ui.add_space(12.0);
+                        if ui
+                            .add(primary_button(p, "Browse Unified Catalog"))
+                            .clicked()
+                        {
+                            self.tab = Tab::Catalog;
+                        }
+                    });
+                });
+            });
+            return;
+        };
+
+        // Header bar.
+        ui.horizontal(|ui| {
+            ui.heading(egui::RichText::new("On Pen").size(22.0).strong());
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} books · {}",
+                    pen.books.len(),
+                    human(pen.books.iter().filter_map(|b| b.kii_len).sum())
+                ))
+                .color(p.muted),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !self.has_active_tasks(),
+                        egui::Button::new("Import .kii / .zip..."),
+                    )
+                    .clicked()
+                    && let Some(files) = rfd::FileDialog::new()
+                        .add_filter("Pen book files", &["kii", "zip", "png", "txt"])
+                        .pick_files()
+                {
+                    self.transfer_in_flight = true;
+                    let _ = self.worker.cmd_tx.send(Command::ImportLocalBooks {
+                        pen: pen.root.clone(),
+                        files,
+                    });
+                }
+                if !pen.junk.is_empty()
+                    && ui
+                        .add_enabled(
+                            !self.has_active_tasks(),
+                            egui::Button::new(
+                                egui::RichText::new(format!("Clean {} junk", pen.junk.len()))
+                                    .color(p.warn),
+                            ),
+                        )
+                        .clicked()
+                {
+                    let _ = self.worker.cmd_tx.send(Command::CleanJunk {
+                        pen: pen.root.clone(),
+                    });
+                }
+                if ui
+                    .button(if self.grid_view { "List" } else { "Grid" })
+                    .clicked()
+                {
+                    self.grid_view = !self.grid_view;
+                }
+                if ui
+                    .add_enabled(!self.plan_loading, egui::Button::new("Check Updates"))
+                    .clicked()
+                {
+                    self.trigger_check_updates(false);
+                }
+            });
+        });
+
+        // Human-readable tapped-missing-books callout with per-book Download & Dismiss.
+        if !pen.tbd.is_empty() {
+            ui.add_space(6.0);
+            egui::Frame::NONE
+                .fill(p.accent_soft)
+                .stroke(egui::Stroke::new(1.0_f32, p.accent.linear_multiply(0.5)))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Missing book(s) tapped with your pen ({}):",
+                                pen.tbd.len()
+                            ))
+                            .color(p.accent)
+                            .strong(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.has_active_tasks(),
+                                    primary_button(p, "Download All"),
+                                )
+                                .clicked()
+                            {
+                                if self.plan.as_ref().map(|pl| pl.total_jobs()).unwrap_or(0) > 0 {
+                                    self.trigger_run_plan();
+                                } else {
+                                    self.trigger_check_updates(true);
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let mut dismiss_mid: Option<String> = None;
+                    let mut download_mid: Option<String> = None;
+                    for mid in &pen.tbd {
+                        let label = self.resolve_mid_label(mid);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&label).color(p.text)).wrap(),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("Dismiss")
+                                        .on_hover_text(
+                                            "Remove from pen TBD.TXT without downloading",
+                                        )
+                                        .clicked()
+                                    {
+                                        dismiss_mid = Some(mid.clone());
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !self.has_active_tasks(),
+                                            egui::Button::new("Download").small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        download_mid = Some(mid.clone());
+                                    }
+                                },
+                            );
+                        });
+                    }
+                    if let Some(mid) = dismiss_mid {
+                        self.worker
+                            .cancelled_mids
+                            .lock()
+                            .unwrap()
+                            .insert(mid.clone());
+                        if let Some(p_snap) = &mut self.pen {
+                            p_snap.tbd.retain(|m| m != &mid);
+                        }
+                        if let Some(pl) = &mut self.plan {
+                            pl.tess
+                                .jobs
+                                .retain(|j| j.tbd_mid.as_deref() != Some(mid.as_str()));
+                            pl.kondoo.retain(|(it, _)| it.mid != mid);
+                        }
+                        let _ = self.worker.cmd_tx.send(Command::DismissTbd {
+                            pen: pen.root.clone(),
+                            mid,
+                        });
+                    }
+                    if let Some(mid) = download_mid {
+                        if let Some(entry) = self.catalog.iter().find(|e| e.mid == mid).cloned() {
+                            self.transfer_in_flight = true;
+                            self.tab = Tab::Transfers;
+                            let _ = self.worker.cmd_tx.send(Command::InstallFromCatalog {
+                                pen: pen.root.clone(),
+                                entries: vec![entry],
+                                prefer_kondoo: None,
+                                parallel: self.cfg.parallel,
+                                keep_cache: self.cfg.keep_cache,
+                            });
+                        } else {
+                            self.trigger_check_updates(true);
+                        }
+                    }
+                });
+        }
+
+        // Search + type filters.
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.pen_query)
+                    .hint_text("Search books on pen by title, MID, publisher...")
+                    .desired_width(320.0),
+            );
+            for t in ["All", "Buch", "Spiel", "Lernmaterial", "Archiv"] {
+                let sel = self.pen_type_filter == t;
+                if ui.selectable_label(sel, t).clicked() {
+                    self.pen_type_filter = t.into();
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        let q = self.pen_query.to_lowercase();
+        let update_mids: BTreeSet<String> = self
+            .plan
+            .as_ref()
+            .map(|pl| {
+                pl.tess
+                    .jobs
+                    .iter()
+                    .filter_map(|j| j.tbd_mid.clone())
+                    .chain(pl.kondoo.iter().map(|(i, _)| i.mid.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let filtered: Vec<Book> = pen
+            .books
+            .iter()
+            .filter(|b| {
+                let kind = b.meta.get("Type").map(|s| s.as_str()).unwrap_or("Buch");
+                let type_ok = self.pen_type_filter == "All"
+                    || kind.eq_ignore_ascii_case(&self.pen_type_filter);
+                let q_ok = q.is_empty()
+                    || b.mid.contains(&q)
+                    || b.title().to_lowercase().contains(&q)
+                    || b.meta
+                        .get("Publisher")
+                        .map(|s| s.to_lowercase().contains(&q))
+                        .unwrap_or(false);
+                type_ok && q_ok
+            })
+            .cloned()
+            .collect();
+
+        for b in &filtered {
+            if b.has_png {
+                self.request_cover(&b.mid, Some(b.path("png")), None);
+            }
+        }
+
+        let pen_root = pen.root.clone();
+        let mut to_delete: Option<Book> = None;
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if self.grid_view {
+                let spacing = 12.0;
+                let avail = (ui.available_width() - 8.0).max(300.0);
+                let cols = ((avail + spacing) / 310.0).floor().clamp(1.0, 4.0) as usize;
+                let card_w = ((avail - spacing * (cols as f32 - 1.0)) / cols as f32).floor();
+
+                for row in filtered.chunks(cols) {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = spacing;
+                        for b in row {
+                            if self.render_pen_book_card(
+                                ui,
+                                p,
+                                b,
+                                update_mids.contains(&b.mid),
+                                card_w,
+                            ) {
+                                to_delete = Some(b.clone());
+                            }
+                        }
+                    });
+                    ui.add_space(spacing);
+                }
+            } else {
+                for b in &filtered {
+                    if self.render_pen_book_row(ui, p, b, update_mids.contains(&b.mid)) {
+                        to_delete = Some(b.clone());
+                    }
+                    ui.add_space(6.0);
+                }
+            }
+        });
+
+        if let Some(book) = to_delete {
+            self.execute_delete_book(pen_root, book);
+        }
+    }
+
+    /// Returns true if the user confirmed deletion of `b`.
+    fn render_pen_book_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        b: &Book,
+        has_update: bool,
+        card_w: f32,
+    ) -> bool {
+        let mut confirmed_delete = false;
+        let card_h = 154.0;
+        let inner_w = (card_w - 28.0).max(160.0);
+        let cover_w = 64.0;
+        let text_w = (inner_w - cover_w - 12.0).max(90.0);
+
+        card_frame(p).show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(inner_w, card_h - 28.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    // Top row: cover + properly wrapped title & publisher.
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(inner_w, 92.0),
+                        egui::Layout::left_to_right(egui::Align::TOP),
+                        |ui| {
+                            self.render_cover_box(ui, p, &b.mid, egui::vec2(cover_w, 86.0));
+                            ui.add_space(2.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(text_w, 90.0),
+                                egui::Layout::top_down(egui::Align::LEFT),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(b.title())
+                                                .strong()
+                                                .size(13.5)
+                                                .color(p.text),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(2.0);
+                                    let pub_name = b
+                                        .meta
+                                        .get("Publisher")
+                                        .map(|s| s.as_str())
+                                        .unwrap_or("Unknown publisher");
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(pub_name).size(11.5).color(p.muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                },
+                            );
+                        },
+                    );
+
+                    ui.add_space(6.0);
+                    // Bottom footer row: metadata pills on left, clean inline delete on right.
+                    ui.horizontal(|ui| {
+                        pill(ui, &b.mid, p.muted, p.surface_alt);
+                        if let Some(len) = b.kii_len {
+                            pill(ui, &human(len), p.muted, p.surface_alt);
+                        }
+                        if has_update {
+                            pill(ui, "Update", p.warn, p.warn_soft);
+                        } else if b.kii_len.is_none() || !b.has_png || !b.has_txt {
+                            pill(ui, "Missing files", p.warn, p.warn_soft);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if self.confirm_delete_mid.as_deref() == Some(b.mid.as_str()) {
+                                if ui.small_button("No").clicked() {
+                                    self.confirm_delete_mid = None;
+                                }
+                                if ui
+                                    .small_button(
+                                        egui::RichText::new("Yes, Delete").color(p.danger).strong(),
+                                    )
+                                    .clicked()
+                                {
+                                    confirmed_delete = true;
+                                }
+                            } else if ui
+                                .small_button(egui::RichText::new("Delete").color(p.danger))
+                                .clicked()
+                            {
+                                self.confirm_delete_mid = Some(b.mid.clone());
+                            }
+                        });
+                    });
+                },
+            );
+        });
+        confirmed_delete
+    }
+
+    fn render_pen_book_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        b: &Book,
+        has_update: bool,
+    ) -> bool {
+        let mut confirmed_delete = false;
+        card_frame(p)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    self.render_cover_box(ui, p, &b.mid, egui::vec2(34.0, 44.0));
+                    ui.vertical(|ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(b.title()).strong().color(p.text))
+                                .wrap(),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · {} · v{}",
+                                b.mid,
+                                b.meta.get("Publisher").map(|s| s.as_str()).unwrap_or(""),
+                                b.version()
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "-".into())
+                            ))
+                            .size(11.5)
+                            .color(p.muted),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.confirm_delete_mid.as_deref() == Some(b.mid.as_str()) {
+                            if ui.small_button("No").clicked() {
+                                self.confirm_delete_mid = None;
+                            }
+                            if ui
+                                .small_button(
+                                    egui::RichText::new("Yes, Delete").color(p.danger).strong(),
+                                )
+                                .clicked()
+                            {
+                                confirmed_delete = true;
+                            }
+                        } else if ui
+                            .small_button(egui::RichText::new("Delete").color(p.danger))
+                            .clicked()
+                        {
+                            self.confirm_delete_mid = Some(b.mid.clone());
+                        }
+                        if let Some(len) = b.kii_len {
+                            ui.label(egui::RichText::new(human(len)).monospace().color(p.muted));
+                        }
+                        if has_update {
+                            pill(ui, "Update available", p.warn, p.warn_soft);
+                        }
+                    });
+                });
+            });
+        confirmed_delete
+    }
+
+    fn render_cover_box(&self, ui: &mut egui::Ui, p: &Palette, key: &str, size: egui::Vec2) {
+        if let Some(tex) = self.covers.get(key) {
+            ui.add(
+                egui::Image::new(tex)
+                    .fit_to_exact_size(size)
+                    .corner_radius(6.0),
+            );
+        } else {
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            ui.painter().rect_filled(rect, 6.0, p.surface_alt);
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "BOOK",
+                egui::FontId::proportional((size.x * 0.22).clamp(9.0, 13.0)),
+                p.muted,
+            );
+        }
+    }
+
+    fn render_catalog(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let kondoo_total = self.catalog.iter().filter(|e| e.kondoo.is_some()).count();
+        let tess_total = self.catalog.iter().filter(|e| e.tessloff.is_some()).count();
+
+        ui.horizontal(|ui| {
+            ui.heading(egui::RichText::new("Catalogs").size(22.0).strong());
+            ui.label(egui::RichText::new("Enable or combine book catalogs below").color(p.muted));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!self.catalog_loading, egui::Button::new("Refresh Catalog"))
+                    .clicked()
+                {
+                    self.catalog_loading = true;
+                    let _ = self.worker.cmd_tx.send(Command::LoadCatalog {
+                        refresh: true,
+                        with_kondoo: self.cfg.include_kondoo,
+                    });
+                }
+                let can_install = self.pen.is_some() && !self.has_active_tasks();
+                if ui
+                    .add_enabled(can_install, primary_button(p, "Install All Kondoo"))
+                    .clicked()
+                    && let Some(pen) = &self.pen
+                {
+                    let entries: Vec<_> = self
+                        .catalog
+                        .iter()
+                        .filter(|e| e.kondoo.is_some())
+                        .cloned()
+                        .collect();
+                    self.transfer_in_flight = true;
+                    self.tab = Tab::Transfers;
+                    let _ = self.worker.cmd_tx.send(Command::InstallFromCatalog {
+                        pen: pen.root.clone(),
+                        entries,
+                        prefer_kondoo: Some(true),
+                        parallel: self.cfg.parallel,
+                        keep_cache: self.cfg.keep_cache,
+                    });
+                }
+            });
+        });
+
+        // Catalog Source Selector bar (explicit checkboxes/toggles per catalog!).
+        ui.add_space(8.0);
+        card_frame(p)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Active catalogs:")
+                            .strong()
+                            .color(p.muted),
+                    );
+                    let show_k = self.cat_show_kondoo;
+                    let show_t = self.cat_show_tessloff;
+                    ui.toggle_value(
+                        &mut self.cat_show_kondoo,
+                        egui::RichText::new(format!(
+                            "{} Kondoo Verlag ({kondoo_total})",
+                            if show_k { "[x]" } else { "[ ]" }
+                        ))
+                        .color(if show_k { p.kondoo } else { p.muted })
+                        .strong(),
+                    );
+                    ui.toggle_value(
+                        &mut self.cat_show_tessloff,
+                        egui::RichText::new(format!(
+                            "{} Tessloff Media Server ({tess_total})",
+                            if show_t { "[x]" } else { "[ ]" }
+                        ))
+                        .color(if show_t { p.accent } else { p.muted })
+                        .strong(),
+                    );
+                    ui.separator();
+                    if ui.small_button("Only Kondoo").clicked() {
+                        self.cat_show_kondoo = true;
+                        self.cat_show_tessloff = false;
+                        self.cat_publisher = "All".into();
+                    }
+                    if ui.small_button("Only Tessloff").clicked() {
+                        self.cat_show_kondoo = false;
+                        self.cat_show_tessloff = true;
+                        self.cat_publisher = "All".into();
+                    }
+                    if ui.small_button("Both").clicked() {
+                        self.cat_show_kondoo = true;
+                        self.cat_show_tessloff = true;
+                        self.cat_publisher = "All".into();
+                    }
+                });
+            });
+
+        ui.add_space(6.0);
+        // Search + Publisher filter + Pen presence filter.
+        let mut publishers: BTreeMap<String, usize> = BTreeMap::new();
+        for e in &self.catalog {
+            if !e.publisher.trim().is_empty() {
+                *publishers.entry(e.publisher.clone()).or_insert(0) += 1;
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.catalog_query)
+                    .hint_text("Search title, MID, publisher, ISBN...")
+                    .desired_width(300.0),
+            );
+            egui::ComboBox::from_id_salt("publisher_filter")
+                .selected_text(format!("Publisher: {}", self.cat_publisher))
+                .width(230.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.cat_publisher, "All".into(), "All publishers");
+                    for (pub_name, count) in &publishers {
+                        ui.selectable_value(
+                            &mut self.cat_publisher,
+                            pub_name.clone(),
+                            format!("{pub_name} ({count})"),
+                        );
+                    }
+                });
+            for (f, label) in [
+                (PenPresenceFilter::All, "All"),
+                (PenPresenceFilter::NotOnPen, "Not on Pen"),
+                (PenPresenceFilter::OnPen, "On Pen"),
+            ] {
+                if ui.selectable_label(self.cat_presence == f, label).clicked() {
+                    self.cat_presence = f;
+                }
+            }
+        });
+
+        if self.catalog_loading {
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Loading Tessloff + Kondoo catalogs...");
+            });
+            return;
+        }
+        if let Some(err) = &self.catalog_error {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(err).color(p.danger));
+        }
+
+        let on_pen: BTreeSet<String> = self
+            .pen
+            .as_ref()
+            .map(|s| s.books.iter().map(|b| b.mid.clone()).collect())
+            .unwrap_or_default();
+
+        let filtered: Vec<index::Entry> = self
+            .catalog
+            .iter()
+            .filter(|e| {
+                let src_ok = (self.cat_show_kondoo && e.kondoo.is_some())
+                    || (self.cat_show_tessloff && e.tessloff.is_some());
+                let pub_ok = self.cat_publisher == "All" || e.publisher == self.cat_publisher;
+                let q_ok = self.catalog_query.is_empty() || index::matches(e, &self.catalog_query);
+                let pres_ok = match self.cat_presence {
+                    PenPresenceFilter::All => true,
+                    PenPresenceFilter::OnPen => on_pen.contains(&e.mid),
+                    PenPresenceFilter::NotOnPen => !on_pen.contains(&e.mid),
+                };
+                src_ok && pub_ok && q_ok && pres_ok
+            })
+            .cloned()
+            .collect();
+
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(format!("{} matching title(s)", filtered.len()))
+                .size(11.5)
+                .color(p.muted),
+        );
+        ui.add_space(4.0);
+
+        let pen_root = self.pen.as_ref().map(|s| s.root.clone());
+        let busy = self.has_active_tasks();
+        let prefer_kondoo_default = self.cat_show_kondoo && !self.cat_show_tessloff;
+
+        egui::ScrollArea::vertical().show_rows(ui, 76.0, filtered.len(), |ui, range| {
+            for e in &filtered[range] {
+                if let Some((m, _)) = &e.tessloff {
+                    self.request_cover(&e.mid, None, Some(m.png_url()));
+                }
+                let installed = on_pen.contains(&e.mid);
+                card_frame(p)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            self.render_cover_box(ui, p, &e.mid, egui::vec2(38.0, 50.0));
+                            ui.vertical(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&e.title)
+                                            .strong()
+                                            .size(13.5)
+                                            .color(p.text),
+                                    );
+                                    if installed {
+                                        pill(ui, "On Pen", p.success, p.success_soft);
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(&e.mid)
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(p.muted),
+                                    );
+                                    ui.label(egui::RichText::new("·").color(p.muted));
+                                    ui.label(
+                                        egui::RichText::new(&e.publisher).size(11.5).color(p.muted),
+                                    );
+                                    if !e.kind.is_empty() {
+                                        pill(ui, &e.kind, p.muted, p.surface_alt);
+                                    }
+                                    if let Some((_, v)) = &e.tessloff {
+                                        pill(
+                                            ui,
+                                            &format!("Tessloff v{v}"),
+                                            p.accent,
+                                            p.accent_soft,
+                                        );
+                                    }
+                                    if let Some(k) = &e.kondoo {
+                                        pill(
+                                            ui,
+                                            &format!("Kondoo ({})", human(k.zip_len)),
+                                            p.kondoo,
+                                            p.kondoo_soft,
+                                        );
+                                    }
+                                });
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let Some(root) = &pen_root else {
+                                        ui.label(
+                                            egui::RichText::new("Connect pen")
+                                                .size(11.0)
+                                                .color(p.muted),
+                                        );
+                                        return;
+                                    };
+                                    let label = if installed { "Reinstall" } else { "Install" };
+                                    if ui.add_enabled(!busy, primary_button(p, label)).clicked() {
+                                        self.dispatch_catalog_install(
+                                            root.clone(),
+                                            vec![e.clone()],
+                                            if prefer_kondoo_default {
+                                                Some(true)
+                                            } else {
+                                                None
+                                            },
+                                        );
+                                    }
+                                    if e.tessloff.is_some()
+                                        && e.kondoo.is_some()
+                                        && !prefer_kondoo_default
+                                        && ui
+                                            .add_enabled(!busy, egui::Button::new("via Kondoo"))
+                                            .clicked()
+                                    {
+                                        self.dispatch_catalog_install(
+                                            root.clone(),
+                                            vec![e.clone()],
+                                            Some(true),
+                                        );
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+        });
+    }
+
+    fn render_transfers(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.horizontal(|ui| {
+            ui.heading(
+                egui::RichText::new("Transfers & Live Diagnostics")
+                    .size(22.0)
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.has_active_tasks()
+                    && ui
+                        .button(egui::RichText::new("Cancel Active").color(p.danger))
+                        .clicked()
+                {
+                    self.worker.cancel_active();
+                }
+                if ui
+                    .add_enabled(
+                        self.pen.is_some() && !self.plan_loading,
+                        egui::Button::new("Re-check Updates"),
+                    )
+                    .clicked()
+                {
+                    self.trigger_check_updates(false);
+                }
+            });
+        });
+
+        ui.add_space(10.0);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Pending Pen Updates & Missing Books")
+                            .size(15.0)
+                            .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let jobs = self.plan.as_ref().map(|pl| pl.total_jobs()).unwrap_or(0);
+                        if jobs > 0
+                            && ui
+                                .add_enabled(
+                                    !self.has_active_tasks(),
+                                    primary_button(p, &format!("Download All ({jobs})")),
+                                )
+                                .clicked()
+                        {
+                            self.trigger_run_plan();
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                if self.plan_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            "Querying Tessloff + Kondoo servers and checking file sizes (HEAD)...",
+                        );
+                    });
+                } else if let Some(err) = &self.plan_error {
+                    ui.label(egui::RichText::new(err).color(p.danger));
+                } else if let Some(plan) = self.plan.clone() {
+                    if plan.total_jobs() == 0 {
+                        ui.label(
+                            egui::RichText::new("Everything on the pen is up to date.")
+                                .color(p.success),
+                        );
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} transfer(s), {} total",
+                                plan.total_jobs(),
+                                human(plan.total_bytes())
+                            ))
+                            .color(p.muted),
+                        );
+                        ui.add_space(4.0);
+                        let mut skip_tess: Option<usize> = None;
+                        let mut skip_kondoo: Option<usize> = None;
+                        let mut dismiss_tbd_mid: Option<String> = None;
+                        for (idx, j) in plan.tess.jobs.iter().enumerate() {
+                            ui.horizontal_wrapped(|ui| {
+                                pill(ui, "Tessloff", p.accent, p.accent_soft);
+                                ui.label(egui::RichText::new(&j.label).strong());
+                                ui.label(
+                                    egui::RichText::new(human(j.size))
+                                        .monospace()
+                                        .color(p.muted),
+                                );
+                                ui.label(egui::RichText::new(&j.reason).color(p.muted));
+                                if ui.small_button("Skip").clicked() {
+                                    skip_tess = Some(idx);
+                                    if j.reason.contains("TBD.TXT") {
+                                        dismiss_tbd_mid = j.tbd_mid.clone();
+                                    }
+                                }
+                            });
+                        }
+                        for (idx, (it, why)) in plan.kondoo.iter().enumerate() {
+                            ui.horizontal_wrapped(|ui| {
+                                pill(ui, "Kondoo", p.kondoo, p.kondoo_soft);
+                                ui.label(
+                                    egui::RichText::new(format!("{} {}", it.mid, it.title))
+                                        .strong(),
+                                );
+                                ui.label(
+                                    egui::RichText::new(human(it.zip_len))
+                                        .monospace()
+                                        .color(p.muted),
+                                );
+                                ui.label(egui::RichText::new(why).color(p.muted));
+                                if ui.small_button("Skip").clicked() {
+                                    skip_kondoo = Some(idx);
+                                    if why.contains("TBD.TXT") {
+                                        dismiss_tbd_mid = Some(it.mid.clone());
+                                    }
+                                }
+                            });
+                        }
+                        if (skip_tess.is_some() || skip_kondoo.is_some())
+                            && let Some(pl) = &mut self.plan
+                        {
+                            if let Some(i) = skip_tess {
+                                pl.tess.jobs.remove(i);
+                            }
+                            if let Some(i) = skip_kondoo {
+                                pl.kondoo.remove(i);
+                            }
+                        }
+                        if let (Some(mid), Some(pen_snap)) = (dismiss_tbd_mid, &self.pen) {
+                            let _ = self.worker.cmd_tx.send(Command::DismissTbd {
+                                pen: pen_snap.root.clone(),
+                                mid,
+                            });
+                        }
+                    }
+                    for n in &plan.tess.notes {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("note: {n}"))
+                                    .size(11.5)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new("Connect a pen and click Re-check Updates.")
+                            .color(p.muted),
+                    );
+                }
+            });
+
+            ui.add_space(12.0);
+
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Transfer Queue").size(15.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Clear Finished").clicked() {
+                            self.tasks.retain(|_, t| t.finished.is_none());
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                if self.tasks.is_empty() {
+                    ui.label(egui::RichText::new("No transfers yet.").color(p.muted));
+                } else {
+                    for t in self.tasks.values().rev() {
+                        egui::Frame::NONE
+                            .fill(p.surface_alt)
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(&t.label).strong());
+                                    let (fg, bg) = match &t.phase {
+                                        Phase::Done => (p.success, p.success_soft),
+                                        Phase::Failed(_) | Phase::Cancelled => {
+                                            (p.danger, p.danger_soft)
+                                        }
+                                        Phase::FlushingFlash | Phase::Retrying { .. } => {
+                                            (p.warn, p.warn_soft)
+                                        }
+                                        _ => (p.accent, p.accent_soft),
+                                    };
+                                    pill(ui, &t.phase.short_label(), fg, bg);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if let Some(eta) = t.eta_secs() {
+                                                ui.label(
+                                                    egui::RichText::new(format!("ETA {eta}s"))
+                                                        .monospace()
+                                                        .color(p.muted),
+                                                );
+                                            }
+                                            let spd = t.speed_bps();
+                                            if spd > 0.0 && t.finished.is_none() {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{}/s",
+                                                        human(spd as u64)
+                                                    ))
+                                                    .monospace()
+                                                    .color(p.accent),
+                                                );
+                                            }
+                                            if t.total > 0 {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} / {}",
+                                                        human(t.pos),
+                                                        human(t.total)
+                                                    ))
+                                                    .monospace()
+                                                    .color(p.muted),
+                                                );
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                if t.total > 0 {
+                                    let frac = (t.pos as f32 / t.total as f32).clamp(0.0, 1.0);
+                                    ui.add(
+                                        egui::ProgressBar::new(frac)
+                                            .desired_height(6.0)
+                                            .fill(p.accent),
+                                    );
+                                } else if t.finished.is_none() {
+                                    ui.add(
+                                        egui::ProgressBar::new(0.0)
+                                            .desired_height(5.0)
+                                            .animate(true)
+                                            .fill(p.accent),
+                                    );
+                                }
+                                if let Some((ok, msg, elapsed)) = &t.finished {
+                                    let col = if *ok { p.success } else { p.danger };
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{msg} ({:.1}s)",
+                                            elapsed.as_secs_f32()
+                                        ))
+                                        .size(11.5)
+                                        .color(col),
+                                    );
+                                }
+                            });
+                        ui.add_space(6.0);
+                    }
+                }
+            });
+
+            ui.add_space(12.0);
+
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Activity Log").size(15.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Copy").clicked() {
+                            let all = self
+                                .logs
+                                .iter()
+                                .map(|l| format!("[{}] {}", l.time, l.text))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            ui.ctx().copy_text(all);
+                        }
+                        if ui.small_button("Clear").clicked() {
+                            self.logs.clear();
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                for l in self.logs.iter().rev().take(40) {
+                    let col = match l.level {
+                        LogLevel::Info => p.muted,
+                        LogLevel::Warn => p.warn,
+                        LogLevel::Error => p.danger,
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("[{}] {}", l.time, l.text))
+                                .monospace()
+                                .size(11.5)
+                                .color(col),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+        });
+    }
+
+    fn render_music(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let Some(pen) = self.pen.clone() else {
+            ui.label(
+                egui::RichText::new("Connect a pen to manage music and recordings.").color(p.muted),
+            );
+            return;
+        };
+
+        ui.horizontal(|ui| {
+            ui.heading(
+                egui::RichText::new("Music & Recordings")
+                    .size(22.0)
+                    .strong(),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !self.has_active_tasks(),
+                        primary_button(p, "Add MP3 / WAV..."),
+                    )
+                    .clicked()
+                    && let Some(files) = rfd::FileDialog::new()
+                        .add_filter("Audio", &["mp3", "wav"])
+                        .pick_files()
+                {
+                    self.transfer_in_flight = true;
+                    let _ = self.worker.cmd_tx.send(Command::AddMusic {
+                        pen: pen.root.clone(),
+                        files,
+                    });
+                }
+            });
+        });
+        ui.label(egui::RichText::new("Tip: Drag & drop .mp3 or .wav files anywhere onto the window to copy them to mp3/.").size(12.0).color(p.muted));
+        ui.add_space(10.0);
+
+        if let Some(track) = self.confirm_delete_music.clone() {
+            egui::Frame::NONE
+                .fill(p.danger_soft)
+                .stroke(egui::Stroke::new(1.0_f32, p.danger))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Delete {} from pen?",
+                                track.file_name().unwrap_or_default().to_string_lossy()
+                            ))
+                            .color(p.danger)
+                            .strong(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Cancel").clicked() {
+                                self.confirm_delete_music = None;
+                            }
+                            if ui
+                                .button(
+                                    egui::RichText::new("Confirm Delete")
+                                        .color(p.danger)
+                                        .strong(),
+                                )
+                                .clicked()
+                            {
+                                let _ = self.worker.cmd_tx.send(Command::DeleteMusic {
+                                    pen: pen.root.clone(),
+                                    path: track,
+                                });
+                                self.confirm_delete_music = None;
+                            }
+                        });
+                    });
+                });
+            ui.add_space(8.0);
+        }
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new(format!("Music (mp3/) - {} file(s)", pen.music.len()))
+                        .size(15.0)
+                        .strong(),
+                );
+                ui.add_space(6.0);
+                if pen.music.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No MP3/WAV tracks on the pen yet.").color(p.muted),
+                    );
+                } else {
+                    for (path, len) in &pen.music {
+                        ui.horizontal(|ui| {
+                            let rel = path.strip_prefix(&pen.root).unwrap_or(path);
+                            ui.label(egui::RichText::new(rel.display().to_string()).color(p.text));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button(egui::RichText::new("Delete").color(p.danger))
+                                        .clicked()
+                                    {
+                                        self.confirm_delete_music = Some(path.clone());
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(human(*len)).monospace().color(p.muted),
+                                    );
+                                },
+                            );
+                        });
+                    }
+                }
+            });
+
+            ui.add_space(12.0);
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Sticker Recordings (record/ & diyrecord/) - {} file(s)",
+                        pen.recordings.len()
+                    ))
+                    .size(15.0)
+                    .strong(),
+                );
+                ui.add_space(6.0);
+                if pen.recordings.is_empty() {
+                    ui.label(egui::RichText::new("No recordings found on the pen.").color(p.muted));
+                } else {
+                    for (tag, path, len) in &pen.recordings {
+                        ui.horizontal(|ui| {
+                            pill(ui, tag, p.accent, p.accent_soft);
+                            let rel = path.strip_prefix(&pen.root).unwrap_or(path);
+                            ui.label(rel.display().to_string());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(human(*len)).monospace().color(p.muted),
+                                    );
+                                },
+                            );
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    fn render_device(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        ui.heading(
+            egui::RichText::new("Device, Auto-Update & Bluetooth")
+                .size(22.0)
+                .strong(),
+        );
+        ui.add_space(10.0);
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new("Sync & Download Engine").size(15.0).strong());
+                ui.add_space(6.0);
+                let mut changed = false;
+                changed |= ui
+                    .checkbox(&mut self.cfg.auto_sync_on_connect, "Auto-sync & update pen automatically when plugged in")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut self.cfg.include_kondoo, "Include Kondoo Verlag books in catalog & updates")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut self.cfg.include_software_updates, "Include pen firmware (firmwareV*.bin) & CD image (imageisoV*.iso) updates")
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut self.cfg.keep_cache, "Keep verified local download cache (~/.cache/otter) for instant reinstalls")
+                    .changed();
+                ui.horizontal(|ui| {
+                    let cache_dir = crate::sync::cache_dir();
+                    let cache_bytes: u64 = std::fs::read_dir(&cache_dir)
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .filter_map(|e| e.metadata().ok().filter(|m| m.is_file()).map(|m| m.len()))
+                        .sum();
+                    ui.label(
+                        egui::RichText::new(format!("Local cache: {} ({})", human(cache_bytes), cache_dir.display()))
+                            .size(11.5)
+                            .color(p.muted),
+                    );
+                    if cache_bytes > 0 && ui.small_button("Clear Cache").clicked() {
+                        if let Ok(rd) = std::fs::read_dir(&cache_dir) {
+                            for e in rd.flatten() {
+                                if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                                    let _ = std::fs::remove_file(e.path());
+                                }
+                            }
+                        }
+                        self.banner = Some((true, "Cleared local download cache.".into(), Instant::now()));
+                    }
+                });
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Connections per file:");
+                    if ui.add(egui::Slider::new(&mut self.cfg.connections, 1..=8)).changed() {
+                        changed = true;
+                        let _ = self.worker.cmd_tx.send(Command::UpdateConnections(self.cfg.connections));
+                    }
+                    ui.label(
+                        egui::RichText::new("(4 recommended: ~80 MB/s on Tessloff; 8+ can trigger server timeouts)")
+                            .size(11.5)
+                            .color(p.muted),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Parallel book downloads:");
+                    changed |= ui.add(egui::Slider::new(&mut self.cfg.parallel, 1..=4)).changed();
+                });
+                if changed {
+                    let _ = self.cfg.save();
+                }
+            });
+
+            ui.add_space(12.0);
+
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("App Auto-Update").size(15.0).strong());
+                    pill(ui, &format!("v{APP_VERSION}"), p.accent, p.accent_soft);
+                });
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("Supports GitHub Releases API or a JSON manifest {version, url, sha256, notes}.")
+                            .size(11.5)
+                            .color(p.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let edited = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.cfg.update_url)
+                                .hint_text("https://api.github.com/repos/DonPavlov/project-otter/releases/latest")
+                                .desired_width(480.0),
+                        )
+                        .changed();
+                    if edited {
+                        let _ = self.cfg.save();
+                    }
+                    if ui.button("Check Now").clicked() {
+                        let _ = self.worker.cmd_tx.send(Command::CheckAppUpdate {
+                            url: self.cfg.update_url.clone(),
+                        });
+                    }
+                });
+                if ui.checkbox(&mut self.cfg.auto_check_app_update, "Automatically check for app updates on launch").changed() {
+                    let _ = self.cfg.save();
+                }
+                if let Some(st) = &self.app_update_status {
+                    ui.label(egui::RichText::new(st).color(p.muted));
+                }
+                if let Some(info) = self.app_update.clone()
+                    && info.is_newer
+                {
+                    ui.add_space(6.0);
+                    if !info.notes.trim().is_empty() {
+                        ui.add(egui::Label::new(egui::RichText::new(&info.notes).size(12.0).color(p.text)).wrap());
+                    }
+                    if ui.add(primary_button(p, &format!("Install v{}", info.latest))).clicked() {
+                        let _ = self.worker.cmd_tx.send(Command::ApplyAppUpdate { info });
+                    }
+                }
+                if let Some(path) = &self.app_updated_path {
+                    ui.add_space(6.0);
+                    if ui.add(primary_button(p, "Restart Project Otter")).clicked() {
+                        let _ = std::process::Command::new(path).spawn();
+                        std::process::exit(0);
+                    }
+                }
+            });
+
+            ui.add_space(12.0);
+
+            if let Some(pen) = self.pen.clone() {
+                card_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Pen Hardware & Integrity").size(15.0).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Verify Kondoo CRC32").clicked() {
+                                let _ = self.worker.cmd_tx.send(Command::VerifyKondoo { pen: pen.root.clone() });
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    egui::Grid::new("settings_ini_grid").num_columns(2).spacing([18.0, 4.0]).show(ui, |ui| {
+                        for (k, v) in &pen.settings.values {
+                            ui.label(egui::RichText::new(k).monospace().color(p.muted));
+                            ui.label(egui::RichText::new(v).monospace());
+                            ui.end_row();
+                        }
+                    });
+                    if !self.verify_rows.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("Kondoo CRC32 Verification").strong());
+                        for (mid, title, st) in &self.verify_rows {
+                            let ok = st.contains("Identical");
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(mid).monospace().color(p.muted));
+                                ui.label(title);
+                                ui.label(egui::RichText::new(st).color(if ok { p.success } else { p.warn }));
+                            });
+                        }
+                    }
+                });
+                ui.add_space(12.0);
+            }
+
+            #[cfg(feature = "ble")]
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Bluetooth LE (Lumi Video / Links)").size(15.0).strong());
+                    pill(
+                        ui,
+                        &self.ble_status,
+                        if self.ble_running { p.accent } else { p.muted },
+                        if self.ble_running { p.accent_soft } else { p.surface_alt },
+                    );
+                });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ble_name_filter)
+                            .hint_text("Optional pen name filter")
+                            .desired_width(220.0),
+                    );
+                    ui.checkbox(&mut self.ble_auto_open, "Auto-open safe http(s) URLs");
+                    if self.ble_running {
+                        if ui.button(egui::RichText::new("Stop BLE").color(p.danger)).clicked() {
+                            self.ble_running = false;
+                            let _ = self.worker.cmd_tx.send(Command::StopBle);
+                        }
+                    } else if ui.add(primary_button(p, "Start BLE Listener")).clicked() {
+                        self.ble_running = true;
+                        let nf = if self.ble_name_filter.trim().is_empty() {
+                            None
+                        } else {
+                            Some(self.ble_name_filter.trim().to_string())
+                        };
+                        let _ = self.worker.cmd_tx.send(Command::StartBle {
+                            name_filter: nf,
+                            auto_open: self.ble_auto_open,
+                        });
+                    }
+                });
+                if !self.ble_events.is_empty() {
+                    ui.add_space(6.0);
+                    for (label, url, _) in self.ble_events.iter().take(12) {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(label).size(12.0));
+                            if let Some(u) = url
+                                && ui.small_button("Open").clicked()
+                            {
+                                crate::ble::open_safe_url(u);
+                            }
+                        });
+                    }
+                }
+            });
+        });
+    }
+}

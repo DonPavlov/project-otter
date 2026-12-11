@@ -1,0 +1,802 @@
+//! Planning and running transfers. Downloads run in parallel into a local cache;
+//! a single writer streams finished files sequentially to the pen via .part + fsync + rename.
+
+use crate::api::{Client, Media};
+use crate::kondoo;
+use crate::pen::{Book, Pen, human};
+use crate::progress::{Phase, ProgressSink, TaskId, url_host};
+use anyhow::{Context, Result, bail};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// Serializes final `.part` commit renames against concurrent book deletions.
+pub static PEN_COMMIT_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Debug, Clone)]
+pub struct FileJob {
+    pub url: String,
+    pub dest: PathBuf,
+    pub cache_name: String,
+    pub expected_md5: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub label: String,
+    pub reason: String,
+    pub files: Vec<FileJob>,
+    pub txt: Option<(PathBuf, String)>,
+    pub tbd_mid: Option<String>,
+    pub size: u64,
+    pub replaces: Option<PathBuf>,
+    pub delete_ext: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Plan {
+    pub jobs: Vec<Job>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FullPlan {
+    pub tess: Plan,
+    pub kondoo: Vec<(kondoo::Item, String)>,
+}
+
+impl FullPlan {
+    pub fn total_jobs(&self) -> usize {
+        self.tess.jobs.len() + self.kondoo.len()
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.tess.jobs.iter().map(|j| j.size).sum::<u64>()
+            + self.kondoo.iter().map(|(i, _)| i.zip_len).sum::<u64>()
+    }
+}
+
+pub fn cache_dir() -> PathBuf {
+    let d = dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("otter");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+fn book_job(
+    m: &Media,
+    version: i64,
+    pen: &Pen,
+    reason: String,
+    size: u64,
+    existing: Option<&Book>,
+) -> Job {
+    let mid = m.mid5();
+    let base = pen.book_dir().join(format!("{mid}_{}", m.area));
+    Job {
+        label: format!("{mid} {}", m.title),
+        reason,
+        files: vec![
+            FileJob {
+                url: m.png_url(),
+                dest: base.with_extension("png"),
+                cache_name: format!("{mid}_v{version}_{}.png", m.area),
+                expected_md5: m.thumb_md5.clone(),
+            },
+            FileJob {
+                url: m.kii_url(version),
+                dest: base.with_extension("kii"),
+                cache_name: format!("{mid}_v{version}_{}.kii", m.area),
+                expected_md5: m.file_md5.clone(),
+            },
+        ],
+        txt: Some((base.with_extension("txt"), m.txt())),
+        tbd_mid: Some(mid),
+        size,
+        replaces: existing.and_then(|b| b.kii_len.map(|_| b.path("kii"))),
+        delete_ext: None,
+    }
+}
+
+pub struct PlanOpts {
+    pub software: bool,
+    pub force: BTreeSet<String>,
+    pub only: Option<BTreeSet<String>>,
+}
+
+/// Decides whether a Tessloff book needs a download/update (ADR 0004).
+#[allow(clippy::too_many_arguments)]
+pub fn decide_book_update(
+    local_len: Option<u64>,
+    local_ver: Option<i64>,
+    is_tessloff_txt: bool,
+    remote_len: Option<u64>,
+    server_version_count: i64,
+    in_tbd: bool,
+    forced: bool,
+    exists_on_pen: bool,
+) -> Option<String> {
+    if forced {
+        return Some("requested".into());
+    }
+    if !exists_on_pen {
+        return if in_tbd {
+            Some("requested by pen (TBD.TXT)".into())
+        } else {
+            None
+        };
+    }
+    let Some(llen) = local_len else {
+        return Some(".kii missing".into());
+    };
+    let lv = local_ver.unwrap_or(0);
+    let newer = is_tessloff_txt && server_version_count > lv;
+    if remote_len.is_some() && remote_len != Some(llen) {
+        Some(format!(
+            "{} ({} on pen, {} on server)",
+            if newer {
+                format!("update v{lv} -> v{server_version_count}")
+            } else {
+                "file differs".into()
+            },
+            human(llen),
+            human(remote_len.unwrap_or(0))
+        ))
+    } else if newer {
+        Some(format!(
+            "update v{lv} -> v{server_version_count} (same size)"
+        ))
+    } else {
+        None
+    }
+}
+
+pub async fn plan(pen: &Pen, api: &Client, o: &PlanOpts) -> Result<Plan> {
+    let books = pen.books()?;
+    let tbd = pen.tbd();
+    let versions = api
+        .versions()
+        .await
+        .context("fetching version list from media server")?;
+
+    let mut wanted: BTreeSet<String> = books.iter().map(|b| b.mid.clone()).collect();
+    wanted.extend(tbd.iter().cloned());
+    wanted.extend(o.force.iter().cloned());
+    if let Some(only) = &o.only {
+        wanted.retain(|m| only.contains(m));
+    }
+    let mut notes = vec![];
+    let known: Vec<String> = wanted
+        .iter()
+        .filter(|m| versions.contains_key(*m))
+        .cloned()
+        .collect();
+    for m in wanted.iter().filter(|m| !versions.contains_key(*m)) {
+        let local = books.iter().find(|b| &b.mid == m);
+        notes.push(format!(
+            "{m} {}: not on the Tessloff server (try Kondoo)",
+            local.map(|b| b.title()).unwrap_or("(requested by pen)")
+        ));
+    }
+    let medias: BTreeMap<String, Media> = api
+        .medias(&known)
+        .await?
+        .into_iter()
+        .map(|m| (m.mid5(), m))
+        .collect();
+
+    let heads = futures_util::future::join_all(known.iter().filter_map(|mid| {
+        let m = medias.get(mid)?;
+        let v = versions[mid];
+        let url = m.kii_url(v);
+        let api = api.clone();
+        let mid = mid.clone();
+        Some(async move { (mid, api.remote_len(&url).await) })
+    }))
+    .await;
+    let remote: BTreeMap<String, Option<u64>> = heads
+        .into_iter()
+        .map(|(m, r)| (m, r.ok().flatten()))
+        .collect();
+
+    let mut jobs = vec![];
+    for mid in &known {
+        let Some(m) = medias.get(mid) else {
+            notes.push(format!("{mid}: server has a version but no metadata"));
+            continue;
+        };
+        let v = versions[mid];
+        let rlen = remote.get(mid).copied().flatten();
+        let local = books.iter().find(|b| &b.mid == mid && b.area == m.area);
+        let reason = decide_book_update(
+            local.and_then(|b| b.kii_len),
+            local.and_then(|b| b.version()),
+            local.map(|b| b.meta.contains_key("URL")).unwrap_or(false),
+            rlen,
+            m.version_count,
+            tbd.contains(mid),
+            o.force.contains(mid),
+            local.is_some(),
+        );
+        match reason {
+            Some(r) => {
+                if rlen.is_none() {
+                    notes.push(format!(
+                        "{mid} {}: v{v} not downloadable right now (HTTP 404/timeout)",
+                        m.title
+                    ));
+                    continue;
+                }
+                jobs.push(book_job(m, v, pen, r, rlen.unwrap_or(0), local));
+            }
+            None => {
+                if let Some(b) = local {
+                    let mut j = book_job(m, v, pen, String::new(), 0, None);
+                    j.files.retain(|f| f.url.ends_with(".png") && !b.has_png);
+                    if b.has_txt {
+                        j.txt = None;
+                    }
+                    if !j.files.is_empty() || j.txt.is_some() {
+                        j.reason = "cover/description missing".into();
+                        j.tbd_mid = None;
+                        jobs.push(j);
+                    }
+                }
+            }
+        }
+    }
+
+    if o.software && o.only.is_none() {
+        let s = pen.settings()?;
+        for (kind, key, name, ext) in [
+            ("imageiso", "ImageVersion", "imageisoV", "iso"),
+            ("firmware", "firmwareVersion", "firmwareV", "bin"),
+        ] {
+            let local = s.int(key).unwrap_or(0);
+            match api.software_version(kind).await {
+                Ok(remote) if remote > local => {
+                    let file = format!("{name}{remote}.{ext}");
+                    let dest = pen.config_dir().join(&file);
+                    if dest.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                        notes.push(format!(
+                            "{file} already on pen, waiting for the pen to install it"
+                        ));
+                        continue;
+                    }
+                    let url = format!("{}/software/{file}", crate::api::FILES_BASE);
+                    let size = api.remote_len(&url).await.ok().flatten().unwrap_or(0);
+                    jobs.push(Job {
+                        label: file.clone(),
+                        reason: format!("{kind} v{local} -> v{remote}"),
+                        files: vec![FileJob {
+                            url,
+                            dest,
+                            cache_name: file.clone(),
+                            expected_md5: None,
+                        }],
+                        txt: None,
+                        tbd_mid: None,
+                        size,
+                        replaces: None,
+                        delete_ext: Some(format!(".{ext}")),
+                    });
+                }
+                Ok(_) => {}
+                Err(e) => notes.push(format!("{kind} version check failed: {e:#}")),
+            }
+        }
+    }
+    Ok(Plan { jobs, notes })
+}
+
+pub fn newer_than(last_modified: &str, t: Option<std::time::SystemTime>) -> bool {
+    let Ok(lm) = chrono::DateTime::parse_from_rfc2822(last_modified) else {
+        return true;
+    };
+    let Some(t) = t else { return true };
+    let t: chrono::DateTime<chrono::Utc> = t.into();
+    lm.with_timezone(&chrono::Utc) > t
+}
+
+pub async fn full_plan(
+    pen: &Pen,
+    api: &Client,
+    no_software: bool,
+    no_kondoo: bool,
+    sink: Option<&dyn ProgressSink>,
+) -> Result<FullPlan> {
+    let task = sink.map(|s| {
+        s.start(
+            "Checking Tessloff & Kondoo updates",
+            0,
+            Phase::CheckingSizes,
+            Some("bookii-medienservice.de / kondoo-verlag.de".into()),
+        )
+    });
+    let popts = PlanOpts {
+        software: !no_software,
+        force: BTreeSet::new(),
+        only: None,
+    };
+    let (tess, kitems) = tokio::join!(plan(pen, api, &popts), async {
+        if no_kondoo {
+            Ok(vec![])
+        } else {
+            kondoo::catalog(api).await
+        }
+    });
+    let mut tess = match tess {
+        Ok(p) => p,
+        Err(e) => {
+            if let (Some(id), Some(s)) = (task, sink) {
+                s.finish(id, false, format!("{e:#}"));
+            }
+            return Err(e);
+        }
+    };
+    let kitems = kitems.unwrap_or_else(|e| {
+        let msg = format!("Kondoo unavailable: {e:#}");
+        if let Some(s) = sink {
+            s.warn(msg);
+        } else {
+            eprintln!("warning: {msg}");
+        }
+        vec![]
+    });
+    let books = pen.books()?;
+    let tbd = pen.tbd();
+    let mut kjobs = vec![];
+    for it in kitems {
+        let local = books.iter().find(|b| b.mid == it.mid);
+        let tjob = tess.jobs.iter().position(|j| {
+            j.tbd_mid.as_deref() == Some(it.mid.as_str()) && !j.reason.contains("cover")
+        });
+        match (local, kondoo::status(pen, &it, false, None)?) {
+            (Some(_), None) => {
+                if let Some(i) = tjob
+                    && !tess.jobs[i].reason.starts_with("update")
+                {
+                    tess.jobs.remove(i);
+                }
+            }
+            (Some(b), Some(why)) => {
+                let tess_update = tjob
+                    .map(|i| tess.jobs[i].reason.starts_with("update"))
+                    .unwrap_or(false);
+                if !tess_update && newer_than(&it.last_modified, b.kii_mtime) {
+                    if let Some(i) = tjob {
+                        tess.jobs.remove(i);
+                    }
+                    kjobs.push((it, format!("Kondoo newer: {why}")));
+                }
+            }
+            (None, _) => {
+                if tbd.contains(&it.mid) && tjob.is_none() {
+                    kjobs.push((it, "requested by pen (TBD.TXT)".into()));
+                }
+            }
+        }
+    }
+    let handled: BTreeSet<String> = kjobs.iter().map(|(i, _)| i.mid.clone()).collect();
+    tess.notes
+        .retain(|n| !handled.iter().any(|m| n.starts_with(m.as_str())));
+    let fp = FullPlan {
+        tess,
+        kondoo: kjobs,
+    };
+    if let (Some(id), Some(s)) = (task, sink) {
+        s.finish(
+            id,
+            true,
+            format!("{} update(s), {}", fp.total_jobs(), human(fp.total_bytes())),
+        );
+    }
+    Ok(fp)
+}
+
+fn part_path_for(dest: &Path) -> PathBuf {
+    let mut os = dest.as_os_str().to_os_string();
+    os.push(".part");
+    PathBuf::from(os)
+}
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Copies `src` to `dest` via `<dest>.part`, pacing flushes every 4 MB, cleaning `.part` on any error,
+/// and verifying SHA-256 on the written pen bytes before committing the rename.
+pub fn copy_to_pen(
+    src: &Path,
+    dest: &Path,
+    task_id: TaskId,
+    mid: Option<&str>,
+    sink: &dyn ProgressSink,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let part = part_path_for(dest);
+    let res: Result<()> = (|| {
+        let mut r = std::fs::File::open(src)?;
+        let len = r.metadata()?.len();
+        sink.set_len(task_id, len);
+        sink.set_pos(task_id, 0);
+        sink.set_phase(task_id, Phase::WritingToPen);
+        let mut w =
+            std::fs::File::create(&part).with_context(|| format!("creating {}", part.display()))?;
+        let mut buf = vec![0u8; 512 << 10];
+        let mut src_hasher = Sha256::new();
+        let mut since_sync = 0u64;
+        loop {
+            if sink.is_job_cancelled(mid) {
+                bail!("cancelled");
+            }
+            let n = r.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            src_hasher.update(&buf[..n]);
+            w.write_all(&buf[..n])?;
+            since_sync += n as u64;
+            if since_sync >= (4 << 20) {
+                w.sync_data()?;
+                since_sync = 0;
+            }
+            sink.inc(task_id, n as u64);
+        }
+        sink.set_phase(task_id, Phase::FlushingFlash);
+        w.sync_all()?;
+        #[cfg(target_os = "linux")]
+        {
+            let _ = nix::fcntl::posix_fadvise(
+                &w,
+                0,
+                0,
+                nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
+            );
+        }
+        drop(w);
+        if sink.is_job_cancelled(mid) {
+            bail!("cancelled");
+        }
+        let expected_sha: String = src_hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if let Some((saved_sha, saved_len)) = crate::checksum::read_sidecar(src)
+            && saved_len == len
+            && saved_sha != expected_sha
+        {
+            bail!("cache checksum mismatch before committing to pen");
+        }
+        sink.set_phase(task_id, Phase::Verifying);
+        let pen_sha = crate::checksum::sha256_file(&part)?;
+        if pen_sha != expected_sha {
+            bail!("pen write verification failed (SHA-256 mismatch)");
+        }
+        {
+            let _guard = PEN_COMMIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if sink.is_job_cancelled(mid) {
+                bail!("cancelled");
+            }
+            std::fs::rename(&part, dest)?;
+        }
+        sync_parent_dir(dest);
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    res
+}
+
+pub async fn run(
+    pen: &Pen,
+    api: &Client,
+    jobs: Vec<Job>,
+    parallel: usize,
+    keep_cache: bool,
+    sink: Arc<dyn ProgressSink>,
+) -> Result<usize> {
+    if jobs.is_empty() {
+        return Ok(0);
+    }
+    let need: u64 = jobs.iter().map(|j| j.size).sum();
+    if let Some((_, free)) = pen.space() {
+        let freed: u64 = jobs
+            .iter()
+            .filter_map(|j| j.replaces.as_ref()?.metadata().ok())
+            .map(|m| m.len())
+            .sum();
+        if need > free + freed {
+            bail!(
+                "not enough space on pen: need {}, free {} (+{} replaced)",
+                human(need),
+                human(free),
+                human(freed)
+            );
+        }
+    }
+    std::fs::create_dir_all(pen.book_dir())?;
+    let cache = cache_dir();
+    let sem = Arc::new(tokio::sync::Semaphore::new(parallel.max(1)));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Job, Vec<(PathBuf, PathBuf)>)>();
+
+    let mut handles = vec![];
+    for job in jobs {
+        let api = api.clone();
+        let sem = sem.clone();
+        let tx = tx.clone();
+        let sink = sink.clone();
+        let cache = cache.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem.acquire_owned().await.unwrap();
+            let mid = job.tbd_mid.as_deref();
+            if sink.is_job_cancelled(mid) {
+                return;
+            }
+            let mut done = vec![];
+            for f in &job.files {
+                if sink.is_job_cancelled(mid) {
+                    return;
+                }
+                let name = f.dest.file_name().unwrap().to_string_lossy().to_string();
+                let label = if name.ends_with(".png") {
+                    format!("Cover: {}", job.label)
+                } else {
+                    format!("DL: {}", job.label)
+                };
+                let id = sink.start(label, 0, Phase::Connecting, url_host(&f.url));
+                let local = cache.join(&f.cache_name);
+                match api
+                    .download(
+                        &f.url,
+                        &local,
+                        id,
+                        mid,
+                        f.expected_md5.as_deref(),
+                        sink.as_ref(),
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        sink.finish(id, true, "downloaded");
+                        done.push((local, f.dest.clone()));
+                    }
+                    Err(e) => {
+                        sink.finish(id, false, format!("{e:#}"));
+                        if !sink.is_job_cancelled(mid) {
+                            sink.error(format!("Failed {}: {e:#}", job.label));
+                        }
+                        return;
+                    }
+                }
+            }
+            if !sink.is_job_cancelled(mid) {
+                let _ = tx.send((job, done));
+            }
+        }));
+    }
+    drop(tx);
+
+    let mut ok = 0;
+    while let Some((job, files)) = rx.recv().await {
+        if sink.is_job_cancelled(job.tbd_mid.as_deref()) {
+            for (src, _) in &files {
+                let _ = std::fs::remove_file(src);
+            }
+            continue;
+        }
+        let pen_root = pen.root.clone();
+        let sink_writer = sink.clone();
+        let res = tokio::task::spawn_blocking({
+            let job = job.clone();
+            let config = Pen { root: pen_root }.config_dir();
+            move || {
+                let mid = job.tbd_mid.as_deref();
+                if let Some(ext) = &job.delete_ext {
+                    for e in std::fs::read_dir(&config)?.flatten() {
+                        if e.file_name()
+                            .to_string_lossy()
+                            .to_lowercase()
+                            .ends_with(ext.as_str())
+                        {
+                            std::fs::remove_file(e.path())?;
+                        }
+                    }
+                }
+                if let Some(old) = &job.replaces {
+                    let free = old
+                        .parent()
+                        .and_then(crate::pen::fs_space)
+                        .map(|(_, avail)| avail)
+                        .unwrap_or(u64::MAX);
+                    if free < job.size + (8 << 20) && old.exists() {
+                        std::fs::remove_file(old)?;
+                    }
+                }
+                for (src, dest) in &files {
+                    if sink_writer.is_job_cancelled(mid) {
+                        bail!("cancelled");
+                    }
+                    let name = dest.file_name().unwrap().to_string_lossy().to_string();
+                    let label = if name.ends_with(".png") {
+                        format!("Pen cover: {}", job.label)
+                    } else {
+                        format!("Pen: {}", job.label)
+                    };
+                    let id = sink_writer.start(label, 0, Phase::WritingToPen, None);
+                    match copy_to_pen(src, dest, id, mid, sink_writer.as_ref()) {
+                        Ok(()) => sink_writer.finish(id, true, "written"),
+                        Err(e) => {
+                            sink_writer.finish(id, false, format!("{e:#}"));
+                            return Err(e);
+                        }
+                    }
+                }
+                if sink_writer.is_job_cancelled(mid) {
+                    bail!("cancelled");
+                }
+                if let Some((p, body)) = &job.txt {
+                    let part = part_path_for(p);
+                    let mut f = std::fs::File::create(&part)?;
+                    f.write_all(body.as_bytes())?;
+                    f.sync_all()?;
+                    drop(f);
+                    std::fs::rename(&part, p)?;
+                    sync_parent_dir(p);
+                }
+                if !keep_cache {
+                    for (src, _) in &files {
+                        let _ = std::fs::remove_file(src);
+                        let _ = std::fs::remove_file(crate::checksum::sidecar_path(src));
+                    }
+                }
+                Ok(())
+            }
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {
+                if let Some(m) = &job.tbd_mid
+                    && let Err(e) = pen.remove_from_tbd(m)
+                {
+                    sink.warn(format!("Could not update TBD.TXT for {m}: {e:#}"));
+                }
+                sink.log(format!("Done: {} ({})", job.label, job.reason));
+                ok += 1;
+            }
+            Ok(Err(e)) => {
+                if sink.is_job_cancelled(job.tbd_mid.as_deref()) {
+                    sink.warn(format!("Cancelled {} (removed/aborted)", job.label));
+                } else {
+                    sink.error(format!("Failed {}: {e:#}", job.label));
+                }
+            }
+            Err(e) => {
+                sink.error(format!("Writer task panicked for {}: {e:#}", job.label));
+            }
+        }
+    }
+    if sink.is_cancelled() {
+        for h in &handles {
+            h.abort();
+        }
+    }
+    for h in handles {
+        let _ = h.await;
+    }
+    Ok(ok)
+}
+
+pub async fn run_kondoo(
+    pen: &Pen,
+    api: &Client,
+    items: Vec<(kondoo::Item, String)>,
+    keep_cache: bool,
+    sink: Arc<dyn ProgressSink>,
+) -> usize {
+    let mut ok = 0;
+    for (it, why) in items {
+        if sink.is_job_cancelled(Some(&it.mid)) {
+            continue;
+        }
+        match kondoo::install(pen, api, &it, keep_cache, sink.clone()).await {
+            Ok(()) => {
+                sink.log(format!("Done: {} {} ({why})", it.mid, it.title));
+                ok += 1;
+            }
+            Err(e) => {
+                if sink.is_job_cancelled(Some(&it.mid)) {
+                    sink.warn(format!("Cancelled {} {}", it.mid, it.title));
+                } else {
+                    sink.error(format!("Failed {} {}: {e:#}", it.mid, it.title));
+                }
+            }
+        }
+    }
+    ok
+}
+
+pub fn print_plan(p: &Plan) {
+    for n in &p.notes {
+        println!("  note: {n}");
+    }
+    if p.jobs.is_empty() {
+        println!("Everything is up to date.");
+        return;
+    }
+    let total: u64 = p.jobs.iter().map(|j| j.size).sum();
+    println!("{} transfer(s), {}:", p.jobs.len(), human(total));
+    for j in &p.jobs {
+        println!(
+            "  {:<45} {:>10}  {}",
+            j.label,
+            if j.size > 0 {
+                human(j.size)
+            } else {
+                "-".into()
+            },
+            j.reason
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_rule_respects_size_and_source() {
+        // Kondoo txt (no URL line), identical size, different version number -> no update.
+        assert_eq!(
+            decide_book_update(
+                Some(332_923_173),
+                Some(2),
+                false,
+                Some(332_923_173),
+                3,
+                false,
+                false,
+                true
+            ),
+            None
+        );
+        // Same size, Tessloff txt (has URL line), newer versionCount -> update.
+        let r = decide_book_update(
+            Some(3_000_000),
+            Some(2),
+            true,
+            Some(3_000_000),
+            3,
+            false,
+            false,
+            true,
+        );
+        assert!(r.unwrap().contains("update v2 -> v3"));
+        // Size differs (09690 case: same txt version, larger server file) -> update.
+        let r = decide_book_update(
+            Some(3_000_000),
+            Some(2),
+            true,
+            Some(3_600_000),
+            2,
+            false,
+            false,
+            true,
+        );
+        assert!(r.unwrap().contains("file differs"));
+        // Requested in TBD.TXT and not on pen -> download.
+        let r = decide_book_update(None, None, false, Some(594_000_000), 10, true, false, false);
+        assert!(r.unwrap().contains("TBD.TXT"));
+    }
+}

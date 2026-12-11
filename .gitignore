@@ -1,0 +1,9 @@
+/target/
+/bin/
+/dist/
+/re/
+*.part
+*.segstate
+*.seg*
+*.bak
+/private/

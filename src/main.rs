@@ -1,0 +1,475 @@
+mod api;
+#[cfg(feature = "ble")]
+mod ble;
+mod checksum;
+#[cfg(feature = "gui")]
+mod gui;
+mod index;
+mod kondoo;
+mod pen;
+mod progress;
+mod sync;
+mod updater;
+
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand};
+use pen::{Pen, human, mid5};
+use progress::{CliSink, ProgressSink};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// Project Otter, an unofficial manager for SONiX-based reading pens: unified GUI + CLI for Tessloff and Kondoo Verlag books,
+/// firmware updates, Bluetooth links, and self-updates.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    /// Mount point of the pen (default: auto-detect).
+    #[arg(long, global = true)]
+    pen: Option<PathBuf>,
+    /// Connections per file (4 recommended; 8+ can trigger Tessloff server timeouts).
+    #[arg(short = 'c', long, global = true)]
+    connections: Option<usize>,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Launch the desktop GUI (default when no subcommand is given).
+    #[cfg(feature = "gui")]
+    Gui,
+    /// Pen settings, versions, storage.
+    Info,
+    /// Books (and music) on the pen.
+    List {
+        /// Also list music in mp3/.
+        #[arg(long)]
+        music: bool,
+    },
+    /// Show what `sync` would do.
+    Check {
+        #[command(flatten)]
+        o: SyncOpts,
+    },
+    /// Fetch everything the pen asked for, book updates, missing files, firmware/image.
+    Sync {
+        #[command(flatten)]
+        o: SyncOpts,
+        /// Only show the plan.
+        #[arg(long, short = 'n')]
+        dry_run: bool,
+    },
+    /// Combined catalog of both sources; filter with a search text.
+    Catalog {
+        query: Vec<String>,
+        /// Re-download the Tessloff catalog instead of using the 24 h cache.
+        #[arg(long)]
+        refresh: bool,
+        /// Only Kondoo books.
+        #[arg(long)]
+        kondoo: bool,
+    },
+    /// Put books on the pen by MID; `kondoo` adds every Kondoo book.
+    Add {
+        #[arg(required = true)]
+        mids: Vec<String>,
+        /// Use this source even if the other has the book.
+        #[arg(long, value_parser = ["tessloff", "kondoo"])]
+        from: Option<String>,
+        #[arg(short = 'j', long, default_value_t = 2)]
+        parallel: usize,
+        #[arg(long)]
+        keep_cache: bool,
+    },
+    /// Delete books from the pen.
+    Remove {
+        #[arg(required = true)]
+        mids: Vec<String>,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Delete macOS/Windows junk (._*, .DS_Store, Thumbs.db, stale .part) from book/.
+    Clean {
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Compare pen files with Kondoo's zips byte for byte (CRC; reads every .kii).
+    Verify,
+    /// Check for or apply an update to this `otter` binary.
+    SelfUpdate {
+        /// Release API or JSON manifest URL (overrides saved config).
+        #[arg(long)]
+        url: Option<String>,
+        /// Only check, do not install.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Connect via Bluetooth and open videos/links the pen sends.
+    #[cfg(feature = "ble")]
+    Listen {
+        /// Part of the pen's Bluetooth name, if several are around.
+        #[arg(long)]
+        name: Option<String>,
+        /// Print URLs only.
+        #[arg(long)]
+        no_open: bool,
+    },
+}
+
+#[derive(clap::Args, Clone)]
+struct SyncOpts {
+    /// Skip firmware and pen image updates.
+    #[arg(long)]
+    no_software: bool,
+    /// Skip Kondoo.
+    #[arg(long)]
+    no_kondoo: bool,
+    /// Parallel downloads.
+    #[arg(short = 'j', long, default_value_t = 2)]
+    parallel: usize,
+    /// Keep downloaded files in ~/.cache/otter.
+    #[arg(long)]
+    keep_cache: bool,
+}
+
+fn open_pen(p: &Option<PathBuf>) -> Result<Pen> {
+    match p {
+        Some(p) => Pen::open(p.clone()),
+        None => Pen::detect(),
+    }
+}
+
+#[cfg(all(windows, feature = "gui"))]
+fn detach_explorer_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, max_count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    let mut pids = [0u32; 2];
+    let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), 2) };
+    if count == 1 {
+        unsafe { FreeConsole() };
+    }
+}
+
+fn confirm(q: &str) -> bool {
+    use std::io::Write;
+    print!("{q} [y/N] ");
+    std::io::stdout().flush().ok();
+    let mut s = String::new();
+    std::io::stdin().read_line(&mut s).ok();
+    matches!(s.trim(), "y" | "Y" | "j" | "J" | "yes")
+}
+
+fn print_full(p: &sync::FullPlan) {
+    sync::print_plan(&p.tess);
+    if !p.kondoo.is_empty() {
+        println!("Kondoo:");
+        for (it, why) in &p.kondoo {
+            println!(
+                "  {:<45} {:>10}  {why}",
+                format!("{} {}", it.mid, it.title),
+                human(it.zip_len)
+            );
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    #[cfg(feature = "gui")]
+    if matches!(cli.cmd, None | Some(Cmd::Gui)) {
+        #[cfg(windows)]
+        detach_explorer_console();
+        return gui::run(cli.pen, cli.connections);
+    }
+
+    #[cfg(not(feature = "gui"))]
+    let Some(cmd) = cli.cmd else {
+        bail!("built without GUI feature; pass a subcommand (see --help)");
+    };
+
+    #[cfg(feature = "gui")]
+    let cmd = cli.cmd.unwrap();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_cli(cli.pen, cli.connections.unwrap_or(4), cmd))
+}
+
+async fn run_cli(pen_arg: Option<PathBuf>, connections: usize, cmd: Cmd) -> Result<()> {
+    let api = api::Client::new(connections)?;
+    let sink: Arc<dyn ProgressSink> = Arc::new(CliSink::new());
+    match cmd {
+        #[cfg(feature = "gui")]
+        Cmd::Gui => unreachable!(),
+        Cmd::Info => {
+            let pen = open_pen(&pen_arg)?;
+            let s = pen.settings()?;
+            println!("Pen:       {}", pen.root.display());
+            for (k, v) in &s.values {
+                println!("  {k:<16} {v}");
+            }
+            if let Some((total, free)) = pen.space() {
+                println!("Storage:   {} free of {}", human(free), human(total));
+            }
+            let books = pen.books()?;
+            println!("Books:     {}", books.len());
+            let tbd = pen.tbd();
+            if !tbd.is_empty() {
+                println!("Requested: {} (run `otter sync`)", tbd.join(", "));
+            }
+            match (
+                api.software_version("firmware").await,
+                api.software_version("imageiso").await,
+            ) {
+                (Ok(f), Ok(i)) => println!(
+                    "Server:    firmware {f} (pen {}), image {i} (pen {})",
+                    s.int("firmwareVersion").unwrap_or(0),
+                    s.int("ImageVersion").unwrap_or(0)
+                ),
+                _ => println!("Server:    unreachable"),
+            }
+        }
+        Cmd::List { music } => {
+            let pen = open_pen(&pen_arg)?;
+            let books = pen.books()?;
+            println!(
+                "{:<6} {:<4} {:<45} {:<26} {:>4} {:>10}  status",
+                "MID", "lang", "title", "publisher", "ver", "size"
+            );
+            for b in &books {
+                let mut st = vec![];
+                if b.kii_len.is_none() {
+                    st.push("no .kii")
+                }
+                if !b.has_png {
+                    st.push("no cover")
+                }
+                if !b.has_txt {
+                    st.push("no .txt")
+                }
+                println!(
+                    "{:<6} {:<4} {:<45.45} {:<26.26} {:>4} {:>10}  {}",
+                    b.mid,
+                    b.area,
+                    b.title(),
+                    b.meta.get("Publisher").map(|s| s.as_str()).unwrap_or(""),
+                    b.version().map(|v| v.to_string()).unwrap_or_default(),
+                    b.kii_len.map(human).unwrap_or_default(),
+                    st.join(", ")
+                );
+            }
+            let total: u64 = books.iter().filter_map(|b| b.kii_len).sum();
+            println!("{} books, {}", books.len(), human(total));
+            if music {
+                for m in pen.music() {
+                    println!("♪ {}", m.strip_prefix(&pen.root).unwrap_or(&m).display());
+                }
+            }
+        }
+        Cmd::Check { o } => {
+            let pen = open_pen(&pen_arg)?;
+            print_full(&sync::full_plan(&pen, &api, o.no_software, o.no_kondoo, None).await?);
+        }
+        Cmd::Sync { o, dry_run } => {
+            let pen = open_pen(&pen_arg)?;
+            let p = sync::full_plan(&pen, &api, o.no_software, o.no_kondoo, None).await?;
+            print_full(&p);
+            if dry_run || p.total_jobs() == 0 {
+                return Ok(());
+            }
+            let n = p.total_jobs();
+            let ok = sync::run(
+                &pen,
+                &api,
+                p.tess.jobs,
+                o.parallel,
+                o.keep_cache,
+                sink.clone(),
+            )
+            .await?
+                + sync::run_kondoo(&pen, &api, p.kondoo, o.keep_cache, sink.clone()).await;
+            println!(
+                "{ok}/{n} done. Wait for the pen to finish before unplugging (or `sync` the disk)."
+            );
+            if ok < n {
+                std::process::exit(1);
+            }
+        }
+        Cmd::Catalog {
+            query,
+            refresh,
+            kondoo,
+        } => {
+            let q = query.join(" ");
+            let on_pen: BTreeSet<String> = open_pen(&pen_arg)
+                .and_then(|p| p.books())
+                .map(|b| b.into_iter().map(|b| b.mid).collect())
+                .unwrap_or_default();
+            let idx = index::build(&api, refresh, true).await?;
+            let mut n = 0;
+            for e in idx.iter().filter(|e| {
+                (q.is_empty() || index::matches(e, &q)) && (!kondoo || e.kondoo.is_some())
+            }) {
+                let ver = e
+                    .tessloff
+                    .as_ref()
+                    .map(|(_, v)| format!("v{v}"))
+                    .unwrap_or_default();
+                println!(
+                    "{} {:<6} {:<46.46} {:<24.24} {:<10.10} {:<16} {}",
+                    if on_pen.contains(&e.mid) { "●" } else { " " },
+                    e.mid,
+                    e.title,
+                    e.publisher,
+                    e.kind,
+                    e.sources(),
+                    ver
+                );
+                n += 1;
+            }
+            println!("{n} entries (● = on pen)");
+        }
+        Cmd::Add {
+            mids,
+            from,
+            parallel,
+            keep_cache,
+        } => {
+            let pen = open_pen(&pen_arg)?;
+            let idx = index::build(&api, false, true).await?;
+            let wanted: Vec<String> = if mids.iter().any(|m| m == "kondoo") {
+                idx.iter()
+                    .filter(|e| e.kondoo.is_some())
+                    .map(|e| e.mid.clone())
+                    .collect()
+            } else {
+                mids.iter().map(|m| mid5(m)).collect()
+            };
+            let mut tess = BTreeSet::new();
+            let mut kon = vec![];
+            for m in &wanted {
+                let Some(e) = idx.iter().find(|e| &e.mid == m) else {
+                    eprintln!("{m}: not in catalog (see `otter catalog`)");
+                    continue;
+                };
+                let use_kondoo = match from.as_deref() {
+                    Some("kondoo") => true,
+                    Some(_) => false,
+                    None => e.tessloff.is_none() || mids.iter().any(|m| m == "kondoo"),
+                };
+                if use_kondoo {
+                    match &e.kondoo {
+                        Some(k) => kon.push((k.clone(), "added".to_string())),
+                        None => eprintln!("{m}: Kondoo has no file for it"),
+                    }
+                } else if e.tessloff.is_some() {
+                    tess.insert(m.clone());
+                } else {
+                    eprintln!("{m}: Tessloff has no file for it");
+                }
+            }
+            let popts = sync::PlanOpts {
+                software: false,
+                force: tess.clone(),
+                only: Some(tess),
+            };
+            let plan = if popts.force.is_empty() {
+                sync::Plan::default()
+            } else {
+                sync::plan(&pen, &api, &popts).await?
+            };
+            print_full(&sync::FullPlan {
+                tess: plan.clone(),
+                kondoo: kon.clone(),
+            });
+            let ok = sync::run(&pen, &api, plan.jobs, parallel, keep_cache, sink.clone()).await?
+                + sync::run_kondoo(&pen, &api, kon, keep_cache, sink.clone()).await;
+            println!("{ok} book(s) added.");
+        }
+        Cmd::Remove { mids, yes } => {
+            let pen = open_pen(&pen_arg)?;
+            let want: BTreeSet<String> = mids.iter().map(|m| mid5(m)).collect();
+            let books: Vec<_> = pen
+                .books()?
+                .into_iter()
+                .filter(|b| want.contains(&b.mid))
+                .collect();
+            if books.is_empty() {
+                bail!("none of these MIDs are on the pen");
+            }
+            for b in &books {
+                println!(
+                    "  {} {} ({})",
+                    b.mid,
+                    b.title(),
+                    b.kii_len.map(human).unwrap_or_default()
+                );
+            }
+            if yes || confirm("Delete these from the pen?") {
+                for b in &books {
+                    pen.delete_book(b)?;
+                }
+                println!("deleted {}", books.len());
+            }
+        }
+        Cmd::Clean { yes } => {
+            let pen = open_pen(&pen_arg)?;
+            let junk = pen.junk_files();
+            if junk.is_empty() {
+                println!("nothing to clean");
+                return Ok(());
+            }
+            for j in &junk {
+                println!("  {}", j.display());
+            }
+            if yes || confirm("Delete these files?") {
+                for j in &junk {
+                    std::fs::remove_file(j)?;
+                }
+            }
+        }
+        Cmd::Verify => {
+            let pen = open_pen(&pen_arg)?;
+            let books = pen.books()?;
+            for it in kondoo::catalog(&api).await? {
+                if books.iter().any(|b| b.mid == it.mid) {
+                    let st = kondoo::status(&pen, &it, true, Some(sink.as_ref()))?;
+                    println!(
+                        "{} {:<40} {}",
+                        it.mid,
+                        it.title,
+                        st.unwrap_or_else(|| "identical to Kondoo".into())
+                    );
+                }
+            }
+        }
+        Cmd::SelfUpdate { url, check } => {
+            let cfg = updater::AppConfig::load();
+            let u = url.unwrap_or(cfg.update_url);
+            let info = updater::check(&api, &u).await?;
+            println!("Current: v{}, Latest: v{}", info.current, info.latest);
+            if !info.is_newer {
+                println!("Already up to date.");
+                return Ok(());
+            }
+            if !info.notes.trim().is_empty() {
+                println!("{}", info.notes.trim());
+            }
+            if check {
+                println!("Download URL: {}", info.download_url);
+                return Ok(());
+            }
+            let exe = updater::apply(&api, &info, sink.as_ref()).await?;
+            println!("Updated {} to v{}.", exe.display(), info.latest);
+        }
+        #[cfg(feature = "ble")]
+        Cmd::Listen { name, no_open } => ble::listen(name, !no_open).await?,
+    }
+    Ok(())
+}
