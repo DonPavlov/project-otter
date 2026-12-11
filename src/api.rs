@@ -146,13 +146,15 @@ pub struct Client {
     pub segments: usize,
 }
 
+const USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
+
 impl Client {
     pub fn new(segments: usize) -> Result<Client> {
         let http = reqwest::Client::builder()
-            .user_agent(format!(
-                "project-otter/{} (+https://github.com/DonPavlov/project-otter)",
-                env!("CARGO_PKG_VERSION")
-            ))
+            // A common browser User-Agent: requests look like ordinary downloads
+            // and do not name or link this project.
+            .user_agent(USER_AGENT)
             .connect_timeout(Duration::from_secs(20))
             .read_timeout(Duration::from_secs(45))
             .pool_max_idle_per_host(16)
