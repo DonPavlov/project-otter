@@ -2,12 +2,15 @@ mod api;
 #[cfg(feature = "ble")]
 mod ble;
 mod checksum;
+mod diag;
 #[cfg(feature = "gui")]
 mod gui;
 mod index;
 mod kondoo;
 mod pen;
 mod progress;
+#[cfg(feature = "gui")]
+mod report;
 mod sync;
 mod updater;
 
@@ -184,7 +187,12 @@ fn main() -> Result<()> {
     if matches!(cli.cmd, None | Some(Cmd::Gui)) {
         #[cfg(windows)]
         detach_explorer_console();
-        return gui::run(cli.pen, cli.connections);
+        diag::init("gui");
+        let res = gui::run(cli.pen, cli.connections);
+        if let Err(e) = &res {
+            diag::error(format!("GUI exited with error: {e:#}"));
+        }
+        return res;
     }
 
     #[cfg(not(feature = "gui"))]
@@ -198,7 +206,12 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(run_cli(cli.pen, cli.connections.unwrap_or(4), cmd))
+    diag::init("cli");
+    let res = rt.block_on(run_cli(cli.pen, cli.connections.unwrap_or(4), cmd));
+    if let Err(e) = &res {
+        diag::error(format!("command failed: {e:#}"));
+    }
+    res
 }
 
 async fn run_cli(pen_arg: Option<PathBuf>, connections: usize, cmd: Cmd) -> Result<()> {

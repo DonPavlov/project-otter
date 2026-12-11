@@ -2,7 +2,7 @@
 # Installs Otter for the current user on Linux (no root needed):
 #   ~/.local/bin/otter                                     the binary
 #   ~/.local/share/applications/otter.desktop              menu / taskbar entry
-#   ~/.local/share/icons/hicolor/{128x128,256x256}/apps/otter.png
+#   ~/.local/share/icons/hicolor/256x256/apps/otter.png
 #
 #   tools/install.sh               build from source, then install
 #   tools/install.sh path/to/otter  install a prebuilt binary (e.g. a release download)
@@ -13,7 +13,9 @@ cd "$(dirname "$0")/.."
 bin_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
 data_dir="${XDG_DATA_HOME:-$HOME/.local/share}"
 app_file="$data_dir/applications/otter.desktop"
-icon_dirs=("$data_dir/icons/hicolor/128x128/apps" "$data_dir/icons/hicolor/256x256/apps")
+icon="$data_dir/icons/hicolor/256x256/apps/otter.png"
+# Older versions also installed a 128 px copy.
+old_icon="$data_dir/icons/hicolor/128x128/apps/otter.png"
 
 refresh() {
     update-desktop-database -q "$data_dir/applications" 2>/dev/null || true
@@ -25,7 +27,7 @@ refresh() {
 }
 
 if [[ "${1:-}" == "--uninstall" ]]; then
-    rm -f "$bin_dir/otter" "$app_file" "${icon_dirs[0]}/otter.png" "${icon_dirs[1]}/otter.png"
+    rm -f "$bin_dir/otter" "$app_file" "$icon" "$old_icon"
     refresh
     echo "Otter removed. Its settings and cache (~/.config/otter, ~/.cache/otter) were kept."
     exit 0
@@ -40,8 +42,8 @@ fi
 [[ -x "$src" ]] || { echo "error: $src is not an executable" >&2; exit 1; }
 
 install -Dm755 "$src" "$bin_dir/otter"
-install -Dm644 assets/otter-icon-128.png "${icon_dirs[0]}/otter.png"
-install -Dm644 assets/otter-icon-256.png "${icon_dirs[1]}/otter.png"
+rm -f "$old_icon"
+install -Dm644 assets/otter-icon-256.png "$icon"
 mkdir -p "$(dirname "$app_file")"
 cat > "$app_file" <<DESKTOP
 [Desktop Entry]

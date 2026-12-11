@@ -29,6 +29,8 @@ pub struct AppConfig {
     pub keep_cache: bool,
     pub include_software_updates: bool,
     pub include_kondoo: bool,
+    /// File a GitHub issue on its own when a task fails (needs a GitHub token).
+    pub auto_report_errors: bool,
 }
 
 impl Default for AppConfig {
@@ -43,6 +45,7 @@ impl Default for AppConfig {
             keep_cache: true,
             include_software_updates: true,
             include_kondoo: true,
+            auto_report_errors: false,
         }
     }
 }
@@ -215,7 +218,7 @@ pub fn parse_release_payload(body: &str, current_str: &str) -> Result<UpdateInfo
     bail!("unrecognized update manifest format (expected JSON manifest or GitHub release JSON)")
 }
 
-fn github_auth_token() -> Option<String> {
+pub fn github_auth_token() -> Option<String> {
     if let Ok(t) = std::env::var("GITHUB_TOKEN").or_else(|_| std::env::var("GH_TOKEN")) {
         let t = t.trim().to_string();
         if !t.is_empty() {

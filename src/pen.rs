@@ -86,6 +86,11 @@ mod automount {
         let mut seen_pen = false;
         for b in blocks.flatten() {
             let sys = b.path();
+            // The pen shows up twice: as a disk (sdX, the storage) and as a small
+            // read-only CD-ROM (srN) holding the firmware image; only the disk counts.
+            if !b.file_name().to_string_lossy().starts_with("sd") {
+                continue;
+            }
             let vendor = fs::read_to_string(sys.join("device/vendor")).unwrap_or_default();
             if !vendor.trim().eq_ignore_ascii_case("SONiX") {
                 continue;
@@ -119,6 +124,7 @@ mod automount {
                 {
                     continue;
                 }
+                crate::diag::info(format!("automount: trying {node} (SONiX pen)"));
                 let out = std::process::Command::new("udisksctl")
                     .args(["mount", "--no-user-interaction", "-b", &node])
                     .output();
@@ -132,6 +138,10 @@ mod automount {
                         "Pen found at {node} but could not run udisksctl ({e}); mount it by hand"
                     )),
                 };
+                match PROBLEM.lock().unwrap().as_deref() {
+                    Some(p) => crate::diag::warn(format!("automount: {p}")),
+                    None => crate::diag::info(format!("automount: mounted {node}")),
+                }
             }
         }
         if !seen_pen {

@@ -15,8 +15,8 @@ Fast, single-binary Rust desktop GUI and CLI manager for SONiX-based optical rea
 
 ## Build
 ```bash
-./tools/build.sh
-# release binary is written to ./bin/otter
+cargo build --release
+# binary: target/release/otter (tools/install.sh installs it, see below)
 ```
 
 Headless CLI build without GUI:
@@ -28,7 +28,7 @@ cargo build --release --no-default-features --features ble
 One-time setup: install MinGW-w64 (`sudo pacman -S mingw-w64-gcc` on Arch/CachyOS, `sudo apt install gcc-mingw-w64-x86-64` on Debian/Ubuntu). The script adds the Rust target itself.
 ```bash
 ./tools/build-windows.sh
-# writes dist/otter-windows-x86_64.exe (with the otter icon embedded) and its .sha256
+# writes target/x86_64-pc-windows-gnu/release/otter.exe (with the otter icon embedded)
 ```
 The release workflow builds native Windows, macOS and Linux binaries on CI.
 
@@ -49,25 +49,30 @@ Download the binary from the releases page and run it. Windows and macOS mount t
 ## Usage
 ```bash
 # Desktop GUI
-./bin/otter
+otter
 
 # CLI
-./bin/otter info
-./bin/otter list --music
-./bin/otter check
-./bin/otter sync
-./bin/otter catalog "Weltatlas"
-./bin/otter catalog --kondoo
-./bin/otter add kondoo
-./bin/otter add 09990
-./bin/otter remove 09990
-./bin/otter clean
-./bin/otter verify
-./bin/otter listen
-./bin/otter self-update
+otter info
+otter list --music
+otter check
+otter sync
+otter catalog "Weltatlas"
+otter catalog --kondoo
+otter add kondoo
+otter add 09990
+otter remove 09990
+otter clean
+otter verify
+otter listen
+otter self-update
 ```
 
 Pass `--pen /path/to/mount` to override auto-detection, or `-c N` to adjust parallel connections per file (default `4`).
+
+## Problems and error reports
+Otter keeps a small debug log of what happened (pen connects and mounts, transfers and their progress, retries, errors) at `~/.cache/otter/logs/otter.log`. It rotates at 1 MB, so it stays under about 2 MB.
+
+The warning sign at the top right of the window turns red when something failed. Click it to see the report before sending: app state, pen info, transfer queue, recent log, debug log and (Linux) kernel USB messages, with your home folder and user name removed. Otter then files a GitHub issue with your GitHub login (`gh auth login` or `GITHUB_TOKEN`), or opens a pre-filled issue page in the browser. Each report is also saved with a screenshot under `~/.cache/otter/reports/`. Automatic filing on failure is opt-in in the report window.
 
 ## Architecture
 Design notes live in [docs/adr/](docs/adr/README.md).

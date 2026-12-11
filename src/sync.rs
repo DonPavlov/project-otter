@@ -413,9 +413,104 @@ fn sync_parent_dir(path: &Path) {
     let _ = path;
 }
 
+/// Attempts per file when the pen drops off the bus mid-write.
+const PEN_WRITE_ATTEMPTS: u64 = 3;
+
+/// Whether an error looks like the pen's USB controller hanging or resetting
+/// (the kernel then fails the pending write), which is worth a retry once the
+/// device answers again, unlike a full disk or a permission problem.
+fn is_device_hiccup(e: &anyhow::Error) -> bool {
+    e.chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|io| {
+            if io.kind() == std::io::ErrorKind::TimedOut {
+                return true;
+            }
+            match io.raw_os_error() {
+                // EIO, ENXIO, ENODEV, ETIMEDOUT
+                #[cfg(unix)]
+                Some(5 | 6 | 19 | 110) => true,
+                // ERROR_CRC, ERROR_GEN_FAILURE, ERROR_SEM_TIMEOUT, ERROR_DEVICE_NOT_CONNECTED
+                #[cfg(windows)]
+                Some(23 | 31 | 121 | 1167) => true,
+                _ => false,
+            }
+        })
+}
+
+/// Adds a plain-language hint to pen write errors whose cause is the device.
+fn explain_pen_error(e: anyhow::Error) -> anyhow::Error {
+    let read_only = e
+        .chain()
+        .filter_map(|c| c.downcast_ref::<std::io::Error>())
+        .any(|io| io.raw_os_error() == Some(30) && cfg!(unix));
+    if read_only {
+        e.context("the pen's filesystem went read-only after a write error; unplug and replug the pen, then retry")
+    } else if is_device_hiccup(&e) {
+        e.context("the pen stopped responding over USB; try another USB port or cable (no hub), then retry")
+    } else {
+        e
+    }
+}
+
+/// Copies `src` to `dest` (see `copy_to_pen_once`). When the pen hangs or resets
+/// mid-write, waits for it to come back and starts the file over, up to
+/// `PEN_WRITE_ATTEMPTS` times.
+pub fn copy_to_pen(
+    src: &Path,
+    dest: &Path,
+    task_id: TaskId,
+    mid: Option<&str>,
+    sink: &dyn ProgressSink,
+) -> Result<()> {
+    let mut attempt = 1;
+    loop {
+        match copy_to_pen_once(src, dest, task_id, mid, sink) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if attempt < PEN_WRITE_ATTEMPTS
+                    && is_device_hiccup(&e)
+                    && !sink.is_job_cancelled(mid) =>
+            {
+                crate::diag::warn(format!(
+                    "pen write of {} failed (attempt {attempt}/{PEN_WRITE_ATTEMPTS}): {e:#}; waiting to retry",
+                    dest.display()
+                ));
+                sink.set_phase(
+                    task_id,
+                    Phase::Retrying {
+                        attempt,
+                        max: PEN_WRITE_ATTEMPTS - 1,
+                        reason: format!("pen I/O error, waiting for it to recover ({e})"),
+                    },
+                );
+                // Give the controller time to finish its reset, and wait for the
+                // mount to be back if it went away.
+                let dir = dest.parent().unwrap_or(dest);
+                for _ in 0..30 {
+                    if sink.is_job_cancelled(mid) {
+                        bail!("cancelled");
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    if dir.is_dir() {
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                attempt += 1;
+            }
+            Err(e) => {
+                let e = explain_pen_error(e);
+                crate::diag::error(format!("pen write of {} failed: {e:#}", dest.display()));
+                return Err(e);
+            }
+        }
+    }
+}
+
 /// Copies `src` to `dest` via `<dest>.part`, pacing flushes every 4 MB, cleaning `.part` on any error,
 /// and verifying SHA-256 on the written pen bytes before committing the rename.
-pub fn copy_to_pen(
+fn copy_to_pen_once(
     src: &Path,
     dest: &Path,
     task_id: TaskId,

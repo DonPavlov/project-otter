@@ -11,6 +11,9 @@ Status: accepted
   with `sync_data()` paced every 4 MiB, `sync_all()`, drop OS page cache (`posix_fadvise(DONTNEED)`
   on Linux), re-hash the `.part` file on the pen against the expected SHA-256, then `rename` and
   `sync_all()` the parent directory.
+- When the pen stops responding mid-write (USB reset, EIO/ETIMEDOUT/ENODEV and the Windows
+  equivalents), the file is started over after waiting for the pen to come back, up to 3 attempts.
+  A filesystem that went read-only after such an error is reported with a replug hint.
 - Free space is checked before starting on Unix (`statvfs`) and Windows (`GetDiskFreeSpaceExW`).
   A file being replaced is deleted beforehand only when free space is tight.
 - After a book is written, its MID is atomically removed from `TBD.TXT`.

@@ -38,6 +38,29 @@ struct TaskState {
     started: Instant,
     samples: VecDeque<(Instant, u64)>,
     finished: Option<(bool, String, Duration)>,
+    /// Last 10 % step written to the debug log, so progress is logged sparsely.
+    logged_step: u64,
+}
+
+impl TaskState {
+    /// Writes a progress line to the debug log at every 10 % step.
+    fn log_progress(&mut self) {
+        if self.total == 0 {
+            return;
+        }
+        let step = (self.pos.min(self.total) * 10 / self.total).min(10);
+        if step > self.logged_step {
+            self.logged_step = step;
+            crate::diag::info(format!(
+                "task '{}': {}% ({} / {}, {}/s)",
+                self.label,
+                step * 10,
+                human(self.pos),
+                human(self.total),
+                human(self.speed_bps() as u64)
+            ));
+        }
+    }
 }
 
 impl TaskState {
@@ -64,13 +87,47 @@ impl TaskState {
     }
 }
 
+/// Why a screenshot was requested: the user opened the report window, or a
+/// task failed and a report is being prepared on its own.
+enum CaptureFor {
+    Manual,
+    Auto(String),
+}
+
+#[derive(Default)]
+struct ReportUi {
+    /// Failures since the last report; the warning triangle shows their count.
+    unreported: Vec<String>,
+    /// Errors already filed automatically this session (no duplicate issues).
+    auto_sent: HashSet<String>,
+    want_capture: Option<CaptureFor>,
+    capture_requested: bool,
+    window_open: bool,
+    title: String,
+    note: String,
+    preview: String,
+    screenshot: Option<Vec<u8>>,
+    saved_dir: Option<PathBuf>,
+    sending: bool,
+    status: Option<(bool, String)>,
+}
+
 struct LogLine {
     time: String,
     level: LogLevel,
     text: String,
 }
 
-const OTTER_ICON_PNG: &[u8] = include_bytes!("../../assets/otter-icon-128.png");
+fn report_title(error: &str) -> String {
+    let one_line = error.lines().next().unwrap_or(error);
+    let mut t: String = one_line.chars().take(90).collect();
+    if one_line.chars().count() > 90 {
+        t.push('…');
+    }
+    crate::report::redact(&format!("Error: {t}"))
+}
+
+const OTTER_ICON_PNG: &[u8] = include_bytes!("../../assets/otter-icon-256.png");
 
 fn load_window_icon() -> Option<Arc<egui::IconData>> {
     let img = image::load_from_memory(OTTER_ICON_PNG).ok()?.to_rgba8();
@@ -96,7 +153,7 @@ fn install_desktop_entry() {
     let (Some(data), Ok(exe)) = (dirs::data_dir(), std::env::current_exe()) else {
         return;
     };
-    let icon = data.join("icons/hicolor/128x128/apps/otter.png");
+    let icon = data.join("icons/hicolor/256x256/apps/otter.png");
     let desktop = data.join("applications/otter.desktop");
     if !icon.exists() {
         if let Some(dir) = icon.parent() {
@@ -191,6 +248,7 @@ struct OtterApp {
 
     tasks: BTreeMap<TaskId, TaskState>,
     logs: VecDeque<LogLine>,
+    report: ReportUi,
     banner: Option<(bool, String, Instant)>,
     verify_rows: Vec<(String, String, String)>,
 
@@ -273,6 +331,7 @@ impl OtterApp {
             transfer_in_flight: false,
             tasks: BTreeMap::new(),
             logs: VecDeque::new(),
+            report: ReportUi::default(),
             banner: None,
             verify_rows: vec![],
             covers: HashMap::new(),
@@ -333,11 +392,16 @@ impl OtterApp {
 
     fn push_log(&mut self, level: LogLevel, text: impl Into<String>) {
         let time = chrono::Local::now().format("%H:%M:%S").to_string();
-        self.logs.push_back(LogLine {
-            time,
-            level,
-            text: text.into(),
-        });
+        let text = text.into();
+        crate::diag::log(
+            match level {
+                LogLevel::Warn => "WARN",
+                LogLevel::Error => "ERROR",
+                _ => "INFO",
+            },
+            format!("ui: {text}"),
+        );
+        self.logs.push_back(LogLine { time, level, text });
         while self.logs.len() > 300 {
             self.logs.pop_front();
         }
@@ -485,6 +549,9 @@ impl OtterApp {
                         self.auto_synced_root = None;
                     }
                     Err(e) => {
+                        if self.pen_error.as_ref() != Some(&e) {
+                            crate::diag::warn(format!("pen scan: {e}"));
+                        }
                         self.pen = None;
                         self.pen_error = Some(e);
                     }
@@ -596,6 +663,23 @@ impl OtterApp {
                         self.push_log(LogLevel::Warn, format!("App update check failed: {e}"));
                     }
                 },
+                WorkerMsg::IssueCreated(res) => {
+                    self.report.sending = false;
+                    match res {
+                        Ok(url) => {
+                            self.push_log(LogLevel::Info, format!("Problem report filed: {url}"));
+                            self.report.unreported.clear();
+                            self.report.status = Some((true, format!("Issue created: {url}")));
+                            if !url.is_empty() {
+                                crate::report::open(&url);
+                            }
+                        }
+                        Err(e) => {
+                            self.push_log(LogLevel::Warn, format!("Could not file the report: {e}"));
+                            self.report.status = Some((false, e));
+                        }
+                    }
+                }
                 WorkerMsg::AppUpdateApplied(res) => match res {
                     Ok(path) => {
                         self.app_updated_path = Some(path.clone());
@@ -670,11 +754,27 @@ impl OtterApp {
                         started: now,
                         samples: VecDeque::from([(now, 0)]),
                         finished: None,
+                        logged_step: 0,
                     },
                 );
+                if let Some(t) = self.tasks.get(&id) {
+                    crate::diag::info(format!(
+                        "task '{}' started ({}, {})",
+                        t.label,
+                        t.phase.short_label(),
+                        human(t.total)
+                    ));
+                }
             }
             ProgressEvent::Phase { id, phase } => {
                 if let Some(t) = self.tasks.get_mut(&id) {
+                    if t.phase != phase {
+                        let level = if matches!(phase, Phase::Retrying { .. }) { "WARN" } else { "INFO" };
+                        crate::diag::log(
+                            level,
+                            format!("task '{}': {} at {}", t.label, phase.short_label(), human(t.pos)),
+                        );
+                    }
                     t.phase = phase;
                 }
             }
@@ -687,6 +787,7 @@ impl OtterApp {
                 if let Some(t) = self.tasks.get_mut(&id) {
                     t.pos = t.pos.saturating_add(delta);
                     t.samples.push_back((now, t.pos));
+                    t.log_progress();
                     while t
                         .samples
                         .front()
@@ -701,6 +802,7 @@ impl OtterApp {
                 if let Some(t) = self.tasks.get_mut(&id) {
                     t.pos = pos;
                     t.samples.push_back((now, t.pos));
+                    t.log_progress();
                 }
             }
             ProgressEvent::Finish { id, ok, message } => {
@@ -709,11 +811,29 @@ impl OtterApp {
                         t.pos = t.total;
                     }
                     let elapsed = now.duration_since(t.started);
+                    crate::diag::log(
+                        if ok { "INFO" } else { "ERROR" },
+                        format!(
+                            "task '{}' {} after {:.1}s at {} / {}: {message}",
+                            t.label,
+                            if ok { "finished" } else { "FAILED" },
+                            elapsed.as_secs_f32(),
+                            human(t.pos),
+                            human(t.total)
+                        ),
+                    );
                     t.phase = if ok {
                         Phase::Done
                     } else {
                         Phase::Failed(message.clone())
                     };
+                    if !ok && !message.to_lowercase().contains("cancel") {
+                        let what = format!("{}: {message}", t.label);
+                        self.report.unreported.push(what.clone());
+                        if self.report.want_capture.is_none() {
+                            self.report.want_capture = Some(CaptureFor::Auto(what));
+                        }
+                    }
                     t.finished = Some((ok, message, elapsed));
                 }
                 while self.tasks.len() > 60 {
@@ -796,6 +916,7 @@ impl eframe::App for OtterApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let p = apply_theme(ctx, self.dark_mode);
         self.poll_messages(ctx);
+        self.handle_screenshots(ctx);
         self.handle_dropped_files(ctx);
 
         if self.has_active_tasks() || self.plan_loading || self.catalog_loading {
@@ -854,6 +975,7 @@ impl eframe::App for OtterApp {
                     .inner_margin(egui::Margin::same(20)),
             )
             .show(ctx, |ui| {
+                self.render_top_strip(ui, &p);
                 if let Some((ok, msg, at)) = &self.banner.clone()
                     && at.elapsed() < Duration::from_secs(10)
                 {
@@ -895,6 +1017,8 @@ impl eframe::App for OtterApp {
                 }
             });
 
+        self.render_report_window(ctx, &p);
+
         // Drag-and-drop hover overlay.
         if !ctx.input(|i| i.raw.hovered_files.is_empty()) {
             let screen = ctx.screen_rect();
@@ -919,6 +1043,444 @@ impl eframe::App for OtterApp {
 }
 
 impl OtterApp {
+    /// Requests a screenshot when a report needs one, and turns the reply into
+    /// a report (saved locally, and filed on its own when auto-report is on).
+    fn handle_screenshots(&mut self, ctx: &egui::Context) {
+        if self.report.want_capture.is_some() && !self.report.capture_requested {
+            self.report.capture_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        }
+        let shot = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        let Some(image) = shot else {
+            return;
+        };
+        let Some(purpose) = self.report.want_capture.take() else {
+            return;
+        };
+        self.report.capture_requested = false;
+        let png = crate::report::encode_png(
+            image.as_raw(),
+            image.size[0] as u32,
+            image.size[1] as u32,
+        );
+        match purpose {
+            CaptureFor::Manual => {
+                self.report.screenshot = png;
+                self.report.title = self.default_report_title();
+                self.report.preview = self.build_report(&self.report.note.clone());
+                self.report.saved_dir = None;
+                self.report.status = None;
+                self.report.window_open = true;
+            }
+            CaptureFor::Auto(what) => {
+                let body = self.build_report("");
+                let dir = crate::report::save(&body, png.as_deref()).ok();
+                if let Some(d) = &dir {
+                    self.push_log(
+                        LogLevel::Warn,
+                        format!(
+                            "Problem report saved to {} (warning sign, top right, to send it)",
+                            d.display()
+                        ),
+                    );
+                }
+                if self.cfg.auto_report_errors
+                    && crate::report::token().is_some()
+                    && self.report.auto_sent.insert(what.clone())
+                    && !self.report.sending
+                {
+                    self.report.sending = true;
+                    let _ = self.worker.cmd_tx.send(Command::CreateIssue {
+                        title: report_title(&what),
+                        body: self.with_screenshot_note(&body, dir.as_deref()),
+                    });
+                }
+            }
+        }
+    }
+
+    fn default_report_title(&self) -> String {
+        match self.report.unreported.last() {
+            Some(e) => report_title(e),
+            None => "Problem report".into(),
+        }
+    }
+
+    fn with_screenshot_note(&self, body: &str, dir: Option<&std::path::Path>) -> String {
+        match dir {
+            Some(d) if d.join("screenshot.png").is_file() => format!(
+                "{body}\n## Screenshot\nSaved locally at `{}` (drag it into this issue).\n",
+                crate::report::redact(&d.join("screenshot.png").display().to_string())
+            ),
+            _ => body.to_string(),
+        }
+    }
+
+    /// Markdown snapshot of what the app shows and did: system, pen, transfer
+    /// queue, recent log and (Linux) kernel USB/storage messages. Home paths
+    /// and the user name are removed.
+    fn build_report(&self, note: &str) -> String {
+        use std::fmt::Write as _;
+        let mut s = String::new();
+        let _ = writeln!(s, "## What happened");
+        let note = note.trim();
+        let _ = writeln!(
+            s,
+            "{}\n",
+            if note.is_empty() { "(no description given)" } else { note }
+        );
+        if !self.report.unreported.is_empty() {
+            let _ = writeln!(s, "**Errors:**");
+            for e in self.report.unreported.iter().rev().take(10) {
+                let _ = writeln!(s, "- `{e}`");
+            }
+            let _ = writeln!(s);
+        }
+        let _ = writeln!(s, "## System\n{}", crate::report::system_info());
+        let tab = match self.tab {
+            Tab::OnPen => "On Pen",
+            Tab::Catalog => "All Catalogs",
+            Tab::Transfers => "Transfers",
+            Tab::Music => "Music & Audio",
+            Tab::Device => "Device & Updates",
+        };
+        let _ = writeln!(s, "- Screen: {tab}\n");
+        let _ = writeln!(s, "## Pen");
+        match &self.pen {
+            Some(pen) => {
+                let _ = writeln!(s, "- Mounted at: `{}`", pen.root.display());
+                let _ = writeln!(
+                    s,
+                    "- Firmware {} / image {} (server: {:?} / {:?})",
+                    pen.settings.int("firmwareVersion").unwrap_or(0),
+                    pen.settings.int("ImageVersion").unwrap_or(0),
+                    self.server_versions.firmware,
+                    self.server_versions.image
+                );
+                if let Some((total, free)) = pen.space {
+                    let _ = writeln!(s, "- Storage: {} free of {}", human(free), human(total));
+                }
+                let _ = writeln!(
+                    s,
+                    "- Books: {}, requested (TBD): {}, music files: {}\n",
+                    pen.books.len(),
+                    pen.tbd.len(),
+                    pen.music.len()
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    s,
+                    "- Not connected{}\n",
+                    self.pen_error
+                        .as_ref()
+                        .map(|e| format!(" ({e})"))
+                        .unwrap_or_default()
+                );
+            }
+        }
+        let _ = writeln!(s, "## App state");
+        let _ = writeln!(
+            s,
+            "- Settings: connections {}, parallel {}, keep cache {}, software updates {}, Kondoo {}, auto-sync {}, auto-report {}",
+            self.cfg.connections,
+            self.cfg.parallel,
+            self.cfg.keep_cache,
+            self.cfg.include_software_updates,
+            self.cfg.include_kondoo,
+            self.cfg.auto_sync_on_connect,
+            self.cfg.auto_report_errors
+        );
+        let _ = writeln!(
+            s,
+            "- Pen source: {}",
+            match &self.pen_override {
+                Some(p) => format!("folder chosen by hand: `{}`", p.display()),
+                None => "auto-detect".into(),
+            }
+        );
+        let _ = writeln!(
+            s,
+            "- Catalog: {} entries{}{}",
+            self.catalog.len(),
+            if self.catalog_loading { ", loading" } else { "" },
+            self.catalog_error.as_ref().map(|e| format!(", error: {e}")).unwrap_or_default()
+        );
+        let plan = self.plan_summary_lines();
+        let _ = writeln!(
+            s,
+            "- Update check: {}{}",
+            if self.plan_loading {
+                "running".to_string()
+            } else if plan.is_empty() {
+                "nothing pending".to_string()
+            } else {
+                plan.join("; ")
+            },
+            self.plan_error.as_ref().map(|e| format!(", error: {e}")).unwrap_or_default()
+        );
+        if let Some((ok, msg, at)) = &self.banner {
+            let _ = writeln!(
+                s,
+                "- Banner ({}, {}s ago): {msg}",
+                if *ok { "ok" } else { "error" },
+                at.elapsed().as_secs()
+            );
+        }
+        if let Some(st) = &self.app_update_status {
+            let _ = writeln!(s, "- App update: {st}");
+        }
+        #[cfg(feature = "ble")]
+        let _ = writeln!(s, "- Bluetooth: {}", self.ble_status);
+        let _ = writeln!(s);
+        let _ = writeln!(s, "## Transfer queue");
+        if self.tasks.is_empty() {
+            let _ = writeln!(s, "(empty)");
+        }
+        for t in self.tasks.values() {
+            let (state, detail) = match &t.finished {
+                Some((true, m, d)) => ("done".to_string(), format!("{m} ({:.1}s)", d.as_secs_f32())),
+                Some((false, m, d)) => ("FAILED".to_string(), format!("{m} ({:.1}s)", d.as_secs_f32())),
+                None => (t.phase.short_label(), String::new()),
+            };
+            let _ = writeln!(
+                s,
+                "- {} [{}] {} / {} {}",
+                t.label,
+                state,
+                human(t.pos),
+                human(t.total),
+                detail
+            );
+        }
+        let _ = writeln!(s);
+        let logs: Vec<String> = self
+            .logs
+            .iter()
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|l| format!("[{}] {:?} {}", l.time, l.level, l.text))
+            .collect();
+        let _ = writeln!(
+            s,
+            "<details><summary>Activity log as shown (last {} lines)</summary>\n\n```\n{}\n```\n</details>\n",
+            logs.len(),
+            logs.join("\n")
+        );
+        if let Some(k) = crate::report::kernel_log() {
+            let _ = writeln!(
+                s,
+                "<details><summary>Kernel log (USB / storage, last hour)</summary>\n\n```\n{k}\n```\n</details>\n"
+            );
+        }
+        // The debug log tail fills what is left of the budget: GitHub caps an
+        // issue body at 65,536 characters (a margin is left for the screenshot note).
+        const BODY_LIMIT: usize = 60_000;
+        let room = BODY_LIMIT.saturating_sub(s.len() + 200).min(40_000);
+        if room > 2_000 {
+            let tail = crate::diag::tail(room);
+            let _ = writeln!(
+                s,
+                "<details><summary>Debug log (last {} KB)</summary>\n\n```\n{}\n```\n</details>\n",
+                tail.len() / 1024,
+                tail.trim_end()
+            );
+        }
+        let mut s = crate::report::redact(&s);
+        if s.len() > BODY_LIMIT {
+            let mut cut = BODY_LIMIT;
+            while !s.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            s.truncate(cut);
+            s.push_str("\n…(cut)\n```\n</details>\n");
+        }
+        s
+    }
+
+    /// The slim row above every tab, with the report button at the right.
+    fn render_top_strip(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let n = self.report.unreported.len();
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (color, tip) = if n > 0 {
+                    (p.danger, format!("{n} problem(s) since the last report: click to report"))
+                } else {
+                    (p.muted, "Report a problem".to_string())
+                };
+                let size = egui::vec2(if n > 0 { 52.0 } else { 30.0 }, 26.0);
+                let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+                let resp = resp.on_hover_text(tip);
+                let painter = ui.painter();
+                if resp.hovered() {
+                    painter.rect_filled(rect, 6.0, p.surface_alt);
+                }
+                let c = egui::pos2(rect.left() + 15.0, rect.center().y);
+                let tri = vec![
+                    egui::pos2(c.x, c.y - 9.0),
+                    egui::pos2(c.x + 10.0, c.y + 8.0),
+                    egui::pos2(c.x - 10.0, c.y + 8.0),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    tri,
+                    if n > 0 { color } else { egui::Color32::TRANSPARENT },
+                    egui::Stroke::new(1.8_f32, color),
+                ));
+                painter.text(
+                    egui::pos2(c.x, c.y + 2.0),
+                    egui::Align2::CENTER_CENTER,
+                    "!",
+                    egui::FontId::proportional(13.0),
+                    if n > 0 { p.bg } else { color },
+                );
+                if n > 0 {
+                    painter.text(
+                        egui::pos2(rect.right() - 12.0, rect.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        n.to_string(),
+                        egui::FontId::proportional(13.0),
+                        color,
+                    );
+                }
+                if resp.clicked() && self.report.want_capture.is_none() {
+                    self.report.want_capture = Some(CaptureFor::Manual);
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+
+    fn render_report_window(&mut self, ctx: &egui::Context, p: &Palette) {
+        if !self.report.window_open {
+            return;
+        }
+        let mut open = true;
+        let has_token = crate::report::token().is_some();
+        egui::Window::new("Report a problem")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([640.0, 560.0])
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("Title");
+                ui.add(egui::TextEdit::singleline(&mut self.report.title).desired_width(f32::INFINITY));
+                ui.add_space(4.0);
+                ui.label("What happened? (optional)");
+                if ui
+                    .add(
+                        egui::TextEdit::multiline(&mut self.report.note)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    self.report.preview = self.build_report(&self.report.note.clone());
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "This goes into the report (home folder and user name removed){}:",
+                        if self.report.screenshot.is_some() {
+                            ", plus a screenshot saved next to it"
+                        } else {
+                            ""
+                        }
+                    ))
+                    .size(11.5)
+                    .color(p.muted),
+                );
+                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.report.preview.as_str())
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+                ui.add_space(6.0);
+                if ui
+                    .checkbox(
+                        &mut self.cfg.auto_report_errors,
+                        "File a GitHub issue automatically when a transfer fails",
+                    )
+                    .on_hover_text("Needs a GitHub login (gh auth login or GITHUB_TOKEN)")
+                    .changed()
+                {
+                    let _ = self.cfg.save();
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let body = self.report.preview.clone();
+                    let title = self.report.title.clone();
+                    let send_label = if has_token {
+                        "Create GitHub issue"
+                    } else {
+                        "Open GitHub issue page"
+                    };
+                    if ui
+                        .add_enabled(!self.report.sending, primary_button(p, send_label))
+                        .on_hover_text(if has_token {
+                            "Files the issue with your GitHub login"
+                        } else {
+                            "Opens a pre-filled issue in your browser; attach the screenshot there"
+                        })
+                        .clicked()
+                    {
+                        let dir = crate::report::save(&body, self.report.screenshot.as_deref()).ok();
+                        let full = self.with_screenshot_note(&body, dir.as_deref());
+                        if has_token {
+                            self.report.sending = true;
+                            self.report.status = Some((true, "Sending…".into()));
+                            let _ = self.worker.cmd_tx.send(Command::CreateIssue { title: title.clone(), body: full });
+                        } else {
+                            crate::report::open(&crate::report::new_issue_url(&title, &full, dir.as_deref()));
+                            if let Some(d) = &dir {
+                                crate::report::open(&d.display().to_string());
+                            }
+                            self.report.unreported.clear();
+                        }
+                        self.report.saved_dir = dir;
+                    }
+                    if ui.button("Save & open folder").clicked() {
+                        match crate::report::save(&body, self.report.screenshot.as_deref()) {
+                            Ok(d) => {
+                                crate::report::open(&d.display().to_string());
+                                self.report.status = Some((true, format!("Saved to {}", d.display())));
+                                self.report.saved_dir = Some(d);
+                            }
+                            Err(e) => self.report.status = Some((false, format!("{e:#}"))),
+                        }
+                    }
+                    if ui.button("Copy").clicked() {
+                        ui.ctx().copy_text(format!("# {title}\n\n{body}"));
+                    }
+                    if ui.button("Clear errors").on_hover_text("Reset the warning sign without reporting").clicked() {
+                        self.report.unreported.clear();
+                    }
+                });
+                if let Some((ok, msg)) = &self.report.status {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(msg).size(11.5).color(if *ok { p.success } else { p.danger }),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+        if !open {
+            self.report.window_open = false;
+        }
+    }
+
     fn render_sidebar(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.horizontal(|ui| {
             if let Some(tex) = &self.logo_tex {
