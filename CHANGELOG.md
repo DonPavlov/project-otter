@@ -4,6 +4,10 @@ All notable changes to Project Otter. Versions follow [semantic versioning](http
 
 ## Unreleased
 
+### Fixed
+- Windows: Otter opens its window on machines without a graphics driver (e.g. VirtualBox); the DirectX 12 renderer was missing from the build.
+- Linux: a pen the desktop mounted writable is switched to read-only after a check, so Windows no longer asks to repair it after it was used on Linux.
+
 ### Changed
 - Otter asks Tessloff and Kondoo for their book lists at most once a day; checking for updates on every pen connect now uses that list. **Refresh** in the catalog (CLI: `--refresh` on `catalog`, `check`, `sync`) asks right away.
 

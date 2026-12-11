@@ -117,34 +117,56 @@ mod automount {
 
     /// Unmounts and mounts again, writable or read-only. Retries while busy
     /// (a cover or folder still being read).
-    fn remount(node: &str, read_only: bool) -> Result<(), String> {
-        let run = |args: &[&str]| -> Result<(), String> {
-            let o = std::process::Command::new("udisksctl")
-                .args(args)
-                .output()
-                .map_err(|e| format!("could not run udisksctl ({e})"))?;
-            if o.status.success() {
-                Ok(())
-            } else {
-                Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
-            }
-        };
+    fn udisks(args: &[&str]) -> Result<(), String> {
+        let o = std::process::Command::new("udisksctl")
+            .args(args)
+            .output()
+            .map_err(|e| format!("could not run udisksctl ({e})"))?;
+        if o.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
+        }
+    }
+
+    /// Unmounts, retrying while busy (a cover or folder still being read).
+    fn unmount(node: &str) -> Result<(), String> {
         let mut last = String::new();
         for _ in 0..5 {
-            match run(&["unmount", "--no-user-interaction", "-b", node]) {
-                Ok(()) => {
-                    last.clear();
-                    break;
-                }
+            match udisks(&["unmount", "--no-user-interaction", "-b", node]) {
+                Ok(()) => return Ok(()),
                 Err(e) => {
                     last = e;
                     std::thread::sleep(std::time::Duration::from_millis(400));
                 }
             }
         }
-        if !last.is_empty() {
-            return Err(format!("could not unmount {node}: {last}"));
+        Err(format!("could not unmount {node}: {last}"))
+    }
+
+    /// Takes over a pen the desktop mounted writable: Linux keeps such a volume marked
+    /// dirty until it is unmounted, so Windows asks for a repair after it. Unmount (clears
+    /// the flag), check, and mount it read-only like Otter's own mounts.
+    fn adopt(node: &str, dev: &str) {
+        crate::diag::info(format!("{node} was mounted writable by the desktop; switching it to read-only"));
+        if let Err(e) = unmount(node) {
+            crate::diag::warn(e);
+            return;
         }
+        match check_and_repair(dev) {
+            Ok(Some(note)) => *REPAIRED.lock().unwrap() = Some(note),
+            Ok(None) => {}
+            Err(e) => crate::diag::warn(format!("filesystem check of {node} failed: {e}")),
+        }
+        match udisks(&["mount", "--no-user-interaction", "-o", "ro", "-b", node]) {
+            Ok(()) => mark_owned(node),
+            Err(e) => crate::diag::warn(format!("could not mount {node} read-only: {e}")),
+        }
+    }
+
+    fn remount(node: &str, read_only: bool) -> Result<(), String> {
+        let run = udisks;
+        unmount(node)?;
         let mut args = vec!["mount", "--no-user-interaction"];
         if read_only {
             args.extend(["-o", "ro"]);
@@ -358,7 +380,19 @@ mod automount {
             }
             for dev in devs {
                 let node = format!("/dev/{dev}");
-                if mounts.lines().any(|l| l.split(' ').next() == Some(node.as_str())) {
+                if let Some(line) = mounts.lines().find(|l| l.split(' ').next() == Some(node.as_str())) {
+                    let rw = line.split(' ').nth(3).is_some_and(|o| !o.split(',').any(|x| x == "ro"));
+                    if rw
+                        && !owned(&node)
+                        && !writing()
+                        && TRIED
+                            .lock()
+                            .unwrap()
+                            .get_or_insert_with(HashSet::new)
+                            .insert(format!("adopt:{node}#{}", seq.trim()))
+                    {
+                        adopt(&node, &dev);
+                    }
                     continue;
                 }
                 if !TRIED
