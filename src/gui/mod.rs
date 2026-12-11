@@ -82,6 +82,48 @@ fn load_window_icon() -> Option<Arc<egui::IconData>> {
     }))
 }
 
+/// Wayland compositors (KWin, Mutter) ignore a window icon the app sets itself:
+/// they look up the .desktop file whose name matches the window's app_id and
+/// take its Icon=. So the window gets app_id "otter".
+const APP_ID: &str = "otter";
+
+/// Writes a desktop entry and icon when none is installed yet (tools/install.sh
+/// normally does this), or when the entry points at a binary that is gone. An
+/// existing, working entry is left alone, so a copy run from elsewhere does not
+/// take it over.
+#[cfg(target_os = "linux")]
+fn install_desktop_entry() {
+    let (Some(data), Ok(exe)) = (dirs::data_dir(), std::env::current_exe()) else {
+        return;
+    };
+    let icon = data.join("icons/hicolor/128x128/apps/otter.png");
+    let desktop = data.join("applications/otter.desktop");
+    if !icon.exists() {
+        if let Some(dir) = icon.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&icon, OTTER_ICON_PNG);
+    }
+    let working = std::fs::read_to_string(&desktop).ok().is_some_and(|text| {
+        text.lines()
+            .find_map(|l| l.strip_prefix("Exec="))
+            .map(|e| std::path::Path::new(e.trim().trim_matches('"')).is_file())
+            .unwrap_or(false)
+    });
+    if !working {
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Project Otter\n\
+             Comment=Manager for SONiX-based reading pens\nExec=\"{}\"\nIcon=otter\n\
+             Terminal=false\nCategories=Utility;\nStartupWMClass=otter\n",
+            exe.display()
+        );
+        if let Some(dir) = desktop.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&desktop, entry);
+    }
+}
+
 pub fn run(
     initial_pen: Option<PathBuf>,
     connections_override: Option<usize>,
@@ -90,8 +132,11 @@ pub fn run(
     if let Some(c) = connections_override {
         cfg.connections = c.clamp(1, 16);
     }
+    #[cfg(target_os = "linux")]
+    install_desktop_entry();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Project Otter")
+        .with_app_id(APP_ID)
         .with_inner_size([1280.0, 820.0])
         .with_min_inner_size([960.0, 640.0]);
     if let Some(icon) = load_window_icon() {
@@ -1146,6 +1191,16 @@ impl OtterApp {
                         );
                         if let Some(err) = &self.pen_error {
                             ui.add(egui::Label::new(egui::RichText::new(err).size(11.0).color(p.danger)).wrap());
+                        }
+                        ui.add_space(6.0);
+                        if ui
+                            .add(primary_button(p, "Search again").min_size(egui::vec2(ui.available_width(), 28.0)))
+                            .on_hover_text("Look for the pen again and retry mounting it. Replugging is also picked up automatically.")
+                            .clicked()
+                        {
+                            self.pen_override = None;
+                            self.pen_error = None;
+                            let _ = self.worker.cmd_tx.send(Command::ScanPen(None));
                         }
                     }
                     ui.add_space(6.0);

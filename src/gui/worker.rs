@@ -199,7 +199,10 @@ impl Worker {
                                 let res = tokio::task::spawn_blocking(move || {
                                     let detected = Pen::detect_all().into_iter().next();
                                     if detected == current_root {
-                                        return None;
+                                        // Still no pen: surface a mount failure if one happened.
+                                        return Pen::mount_problem()
+                                            .filter(|_| detected.is_none())
+                                            .map(Err);
                                     }
                                     Some(scan_pen_blocking(detected))
                                 })
@@ -231,6 +234,9 @@ impl Worker {
                             let api_c = api.clone();
                             tokio::spawn(async move {
                                 let snap = tokio::task::spawn_blocking(move || {
+                                    if override_path.is_none() {
+                                        Pen::retry_mount();
+                                    }
                                     scan_pen_blocking(override_path)
                                 })
                                 .await
@@ -968,7 +974,10 @@ fn scan_pen_blocking(override_path: Option<PathBuf>) -> Result<Option<PenSnapsho
         None => {
             let mut all = Pen::detect_all();
             if all.is_empty() {
-                return Ok(None);
+                return match Pen::mount_problem() {
+                    Some(p) => Err(p),
+                    None => Ok(None),
+                };
             }
             Pen::open(all.remove(0)).map_err(|e| format!("{e:#}"))?
         }

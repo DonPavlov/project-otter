@@ -51,6 +51,95 @@ impl Book {
     }
 }
 
+/// Mounts plugged-in but unmounted SONiX pen partitions through udisks, the way a
+/// desktop automounter would (KDE, for one, does not automount by default).
+/// Each attached device is tried once, so a refused or failed mount is not
+/// retried on every poll.
+#[cfg(target_os = "linux")]
+mod automount {
+    use std::collections::HashSet;
+    use std::fs;
+    use std::sync::Mutex;
+
+    /// Attached devices already tried (node#diskseq), and the last mount failure.
+    static TRIED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    static PROBLEM: Mutex<Option<String>> = Mutex::new(None);
+
+    pub fn forget() {
+        *TRIED.lock().unwrap() = None;
+        *PROBLEM.lock().unwrap() = None;
+    }
+
+    pub fn problem() -> Option<String> {
+        PROBLEM.lock().unwrap().clone()
+    }
+
+    /// Mounts plugged-in but unmounted SONiX pen partitions through udisks, the
+    /// way a desktop automounter would (KDE, for one, does not automount by
+    /// default). Each attach is tried once, so a refused mount is not retried on
+    /// every poll; `forget` clears that for an explicit retry.
+    pub fn run() {
+        let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+        let Ok(blocks) = fs::read_dir("/sys/block") else {
+            return;
+        };
+        let mut seen_pen = false;
+        for b in blocks.flatten() {
+            let sys = b.path();
+            let vendor = fs::read_to_string(sys.join("device/vendor")).unwrap_or_default();
+            if !vendor.trim().eq_ignore_ascii_case("SONiX") {
+                continue;
+            }
+            seen_pen = true;
+            let disk = b.file_name().to_string_lossy().into_owned();
+            // diskseq changes on every attach, so a replugged pen is tried again.
+            let seq = fs::read_to_string(sys.join("diskseq")).unwrap_or_default();
+            // Partitions are subdirectories named after the disk (sde1, ...); a
+            // partitionless stick carries the filesystem on the disk itself.
+            let mut devs: Vec<String> = fs::read_dir(&sys)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(&disk) && n != &disk)
+                .collect();
+            if devs.is_empty() {
+                devs.push(disk.clone());
+            }
+            for dev in devs {
+                let node = format!("/dev/{dev}");
+                if mounts.lines().any(|l| l.split(' ').next() == Some(node.as_str())) {
+                    continue;
+                }
+                if !TRIED
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashSet::new)
+                    .insert(format!("{node}#{}", seq.trim()))
+                {
+                    continue;
+                }
+                let out = std::process::Command::new("udisksctl")
+                    .args(["mount", "--no-user-interaction", "-b", &node])
+                    .output();
+                *PROBLEM.lock().unwrap() = match out {
+                    Ok(o) if o.status.success() => None,
+                    Ok(o) => Some(format!(
+                        "Pen found at {node} but mounting failed: {}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    )),
+                    Err(e) => Some(format!(
+                        "Pen found at {node} but could not run udisksctl ({e}); mount it by hand"
+                    )),
+                };
+            }
+        }
+        if !seen_pen {
+            *PROBLEM.lock().unwrap() = None;
+        }
+    }
+}
+
 /// Strips the NUL padding the pen firmware writes into its text files.
 fn clean_line(l: &str) -> &str {
     l.split('\0').next().unwrap_or("").trim()
@@ -90,6 +179,7 @@ impl Pen {
         let mut found = Vec::new();
         #[cfg(target_os = "linux")]
         {
+            automount::run();
             let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
             for line in mounts.lines() {
                 let Some(mp) = line.split(' ').nth(1) else {
@@ -131,11 +221,29 @@ impl Pen {
         found
     }
 
+    /// Forgets which plugged-in pens automount already tried, so the next
+    /// detection tries them again (an explicit "search again").
+    pub fn retry_mount() {
+        #[cfg(target_os = "linux")]
+        automount::forget();
+    }
+
+    /// Why a pen that is plugged in could not be mounted, if that happened.
+    pub fn mount_problem() -> Option<String> {
+        #[cfg(target_os = "linux")]
+        return automount::problem();
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
     /// Finds a mounted pen by looking for configure/settings.ini on every mount.
     pub fn detect() -> Result<Pen> {
         let mut found = Self::detect_all();
         match found.len() {
-            0 => bail!("no pen found; is it plugged in and mounted? (or pass --pen <mountpoint>)"),
+            0 => match Self::mount_problem() {
+                Some(p) => bail!("{p} (or pass --pen <mountpoint>)"),
+                None => bail!("no pen found; is it plugged in and mounted? (or pass --pen <mountpoint>)"),
+            },
             1 => Ok(Pen {
                 root: found.remove(0),
             }),

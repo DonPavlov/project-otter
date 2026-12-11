@@ -24,6 +24,28 @@ Headless CLI build without GUI:
 cargo build --release --no-default-features --features ble
 ```
 
+### Windows binary (cross-compiled from Linux)
+One-time setup: install MinGW-w64 (`sudo pacman -S mingw-w64-gcc` on Arch/CachyOS, `sudo apt install gcc-mingw-w64-x86-64` on Debian/Ubuntu). The script adds the Rust target itself.
+```bash
+./tools/build-windows.sh
+# writes dist/otter-windows-x86_64.exe (with the otter icon embedded) and its .sha256
+```
+The release workflow builds native Windows, macOS and Linux binaries on CI.
+
+## Install
+
+### Linux
+Installs for the current user, no root needed: the binary goes to `~/.local/bin/otter`, plus an app-menu entry and icon (so the icon also shows on Wayland).
+```bash
+./tools/install.sh                         # build from source and install
+./tools/install.sh ~/Downloads/otter-linux-x86_64   # or install a downloaded release
+./tools/install.sh --uninstall             # remove it again (settings and cache are kept)
+```
+If the pen is plugged in but not mounted (KDE, for example, does not automount by default), Otter mounts it through udisks itself.
+
+### Windows / macOS
+Download the binary from the releases page and run it. Windows and macOS mount the pen on their own.
+
 ## Usage
 ```bash
 # Desktop GUI
