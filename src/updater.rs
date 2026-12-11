@@ -33,8 +33,9 @@ pub struct AppConfig {
     pub error_reports: Option<bool>,
     /// Backup folder for the pen's recordings (None = Documents/Otter Recordings).
     pub recordings_dir: Option<PathBuf>,
-    /// Copy new recordings into the backup folder whenever a pen is connected.
-    pub auto_backup_recordings: bool,
+    /// Copy new recordings into the backup folder without asking (else Otter asks when
+    /// there are new ones). A new name, so 0.2.6/0.2.7's automatic default is not kept.
+    pub always_backup_recordings: bool,
     /// A recordings backup exists in `recordings_dir`; if its index vanishes, the folder is missing.
     pub recordings_backup_made: bool,
 }
@@ -53,7 +54,7 @@ impl Default for AppConfig {
             include_kondoo: true,
             error_reports: None,
             recordings_dir: None,
-            auto_backup_recordings: true,
+            always_backup_recordings: false,
             recordings_backup_made: false,
         }
     }

@@ -146,6 +146,8 @@ struct RecUi {
     auto_running: bool,
     /// Recordings (pen, place, size, date) an automatic backup already tried this session.
     auto_tried: BTreeSet<(String, String, u64, i64)>,
+    /// Recordings the user answered "Not now" for, this session.
+    not_now: BTreeSet<(String, String, u64, i64)>,
 }
 
 impl RecUi {
@@ -1953,7 +1955,7 @@ impl OtterApp {
                                 if iso_new { p.warn_soft } else { p.surface_alt },
                             );
                         });
-                        self.render_backup_folder_notice(ui, p);
+                        self.render_recordings_notice(ui, p);
                         ui.add_space(8.0);
                         let summary_lines = self.plan_summary_lines();
                         if pending_n > 0 {
@@ -3388,10 +3390,10 @@ impl OtterApp {
             && !crate::recordings::library_exists(&self.cfg.recordings_dir())
     }
 
-    /// Backs up new recordings without asking: the backup never overwrites or deletes,
-    /// so there is nothing to decide. Each recording is tried once per session.
+    /// With "always back up" on, backs up new recordings without asking. Each recording
+    /// is tried once per session.
     fn auto_backup_recordings(&mut self) {
-        if !self.cfg.auto_backup_recordings || self.rec.auto_running || self.recordings_dir_missing() {
+        if !self.cfg.always_backup_recordings || self.rec.auto_running || self.recordings_dir_missing() {
             return;
         }
         let Some(pen) = &self.pen else { return };
@@ -3422,9 +3424,20 @@ impl OtterApp {
         }
     }
 
-    /// One quiet line in the pen card when the backup folder is missing, so backups do not
-    /// stop unnoticed. Never a popup.
-    fn render_backup_folder_notice(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    /// Recordings on the pen that are not backed up and not answered "Not now".
+    fn unasked_recordings(&self) -> Vec<(String, String, u64, i64)> {
+        let Some(pen) = &self.pen else { return vec![] };
+        pen.recordings
+            .iter()
+            .filter(|r| !self.rec.backed_up(&pen.pen_name, r))
+            .map(|r| (pen.pen_name.clone(), r.rel.clone(), r.size, r.mtime))
+            .filter(|k| !self.rec.not_now.contains(k))
+            .collect()
+    }
+
+    /// One quiet line in the pen card: new recordings to back up (unless that happens
+    /// automatically), or the backup folder is missing. Nothing otherwise; never a popup.
+    fn render_recordings_notice(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let small = |t: String, c| egui::RichText::new(t).size(11.5).color(c);
         if self.recordings_dir_missing() {
             ui.add_space(6.0);
@@ -3450,7 +3463,42 @@ impl OtterApp {
                     self.auto_backup_recordings();
                 }
             });
+            return;
         }
+        if self.cfg.always_backup_recordings || self.rec.auto_running {
+            return;
+        }
+        let new = self.unasked_recordings();
+        if new.is_empty() {
+            return;
+        }
+        ui.add_space(6.0);
+        ui.label(small(
+            if new.len() == 1 {
+                "1 new recording on the pen is not backed up.".into()
+            } else {
+                format!("{} new recordings on the pen are not backed up.", new.len())
+            },
+            p.muted,
+        ));
+        ui.horizontal(|ui| {
+            if ui.small_button("Back up").clicked() {
+                self.rec.auto_running = true;
+                self.backup_recordings(new.iter().map(|k| k.1.clone()).collect());
+            }
+            if ui.small_button("Not now").on_hover_text("Asked again when there are newer recordings").clicked() {
+                self.rec.not_now.extend(new.iter().cloned());
+            }
+            if ui
+                .small_button("Always")
+                .on_hover_text("Back up new recordings without asking (change under Music & Audio)")
+                .clicked()
+            {
+                self.cfg.always_backup_recordings = true;
+                let _ = self.cfg.save();
+                self.auto_backup_recordings();
+            }
+        });
     }
 
     fn render_recordings(&mut self, ui: &mut egui::Ui, p: &Palette, pen: &PenSnapshot) {
@@ -3561,13 +3609,13 @@ impl OtterApp {
             if let Some(e) = &self.rec.error {
                 ui.label(egui::RichText::new(e).size(11.5).color(p.danger));
             }
-            let mut auto = self.cfg.auto_backup_recordings;
+            let mut auto = self.cfg.always_backup_recordings;
             if ui
-                .checkbox(&mut auto, "Back up new recordings automatically when the pen is connected")
-                .on_hover_text("Nothing in the backup is ever overwritten or deleted")
+                .checkbox(&mut auto, "Always back up new recordings automatically")
+                .on_hover_text("Off: Otter asks in the pen card when there are new recordings. Nothing in the backup is ever overwritten or deleted.")
                 .changed()
             {
-                self.cfg.auto_backup_recordings = auto;
+                self.cfg.always_backup_recordings = auto;
                 let _ = self.cfg.save();
                 self.auto_backup_recordings();
             }

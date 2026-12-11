@@ -2,6 +2,11 @@
 
 All notable changes to Project Otter. Versions follow [semantic versioning](https://semver.org).
 
+## 0.2.8 (2026-12-11)
+
+### Changed
+- Recordings are no longer backed up on their own. When the pen has new recordings, Otter asks with one short line in the pen card: **Back up**, **Not now** or **Always**. Choose **Always** (or the setting under Music & Audio) to back them up without asking.
+
 ## 0.2.7 (2026-12-11)
 
 ### Fixed

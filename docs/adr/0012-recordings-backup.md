@@ -17,10 +17,12 @@ on the pen in a moment. Pens also reuse file names after a deletion.
   once.
 - **Nothing is lost**: the library never deletes. A recording that comes back under a reused name
   is stored next to the old one as `NAME (2).ext`.
-- **Automatic, without asking**: when a pen is scanned, recordings that are not backed up are
-  copied (`auto_backup_recordings`, on by default). There is nothing to decide, since the library
-  never overwrites or deletes; a changed recording is kept next to the old one. Each recording is
-  tried once per session, so a failing file does not repeat.
+- **Ask only when new, or always automatic**: by default, when the pen has recordings that are
+  not backed up, one quiet line in the pen card offers Back up / Not now / Always; nothing is
+  shown otherwise, and never a popup. "Not now" lasts until newer recordings appear.
+  `always_backup_recordings` (off by default; Music & Audio, or "Always") copies them without
+  asking, each recording tried once per session. The library never overwrites or deletes; a
+  changed recording is kept next to the old one.
 - **Same folder, checked**: once a backup exists (`recordings_backup_made`), a missing index means
   the folder is gone (drive not connected, moved). Otter then backs up nothing and shows one line
   in the pen card (Choose folder… / Start a new backup here) instead of quietly starting a second,
