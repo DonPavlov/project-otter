@@ -128,6 +128,9 @@ struct ReportUi {
     status: Option<(bool, String)>,
     /// A report waiting for the one-time "send automatically?" answer.
     pending: Option<crate::report::Report>,
+    /// Since when the "thank you" otter is shown (after a report was sent by hand).
+    thanks: Option<Instant>,
+    thanks_tex: Option<egui::TextureHandle>,
 }
 
 /// Recordings backup: the library index and what is selected.
@@ -178,6 +181,8 @@ fn report_title(error: &str) -> String {
     }
     crate::report::redact(&format!("Error: {t}"))
 }
+
+const OTTER_THANKS_PNG: &[u8] = include_bytes!("../../assets/otter-thanks.png");
 
 const OTTER_ICON_PNG: &[u8] = include_bytes!("../../assets/otter-icon-256.png");
 
@@ -577,7 +582,12 @@ impl OtterApp {
     fn poll_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.worker.msg_rx.try_recv() {
             match msg {
-                WorkerMsg::PenScanned(res) => match res {
+                WorkerMsg::PenScanned(res) => {
+                    if let Some(note) = crate::pen::Pen::take_repair_note() {
+                        self.push_log(LogLevel::Warn, note.clone());
+                        self.banner = Some((true, note, Instant::now()));
+                    }
+                    match res {
                     Ok(Some(snap)) => {
                         let new_root = self.pen.as_ref().map(|p| &p.root) != Some(&snap.root);
                         let root = snap.root.clone();
@@ -626,7 +636,8 @@ impl OtterApp {
                         self.pen = None;
                         self.pen_error = Some(e);
                     }
-                },
+                }
+                }
                 WorkerMsg::ServerVersions(v) => self.server_versions = v,
                 WorkerMsg::RecordingsChanged => self.rec.reload(&self.cfg),
                 WorkerMsg::CatalogLoaded(res) => {
@@ -1171,6 +1182,12 @@ impl OtterApp {
         match crate::report::send(report) {
             Some(id) => {
                 self.report.unreported.clear();
+                if manual {
+                    // Close the report window and bow.
+                    self.report.window_open = false;
+                    self.report.note.clear();
+                    self.report.thanks = Some(Instant::now());
+                }
                 self.push_log(
                     LogLevel::Info,
                     format!("Error report sent to the developer (ID {})", &id[..8.min(id.len())]),
@@ -1458,6 +1475,7 @@ impl OtterApp {
                         self.set_error_reports(true);
                         if let Some(r) = self.report.pending.take() {
                             self.send_report(r);
+                            self.report.thanks = Some(Instant::now());
                         }
                     }
                     if ui.button("No, thanks").clicked() {
@@ -1468,8 +1486,61 @@ impl OtterApp {
             });
     }
 
+    /// "Thank you for your report" with the bowing otter, for a few seconds.
+    fn render_thanks(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(since) = self.report.thanks else { return };
+        if since.elapsed() > Duration::from_secs(6) {
+            self.report.thanks = None;
+            return;
+        }
+        let tex = self.report.thanks_tex.get_or_insert_with(|| {
+            let img = image::load_from_memory(OTTER_THANKS_PNG)
+                .map(|i| i.to_rgba8())
+                .unwrap_or_default();
+            let size = [img.width() as usize, img.height() as usize];
+            ctx.load_texture(
+                "otter-thanks",
+                egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()),
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        let tex_id = tex.id();
+        let mut close = false;
+        egui::Window::new("thanks")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(p.surface)
+                    .inner_margin(egui::Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add(egui::Image::new((tex_id, egui::vec2(160.0, 160.0))).corner_radius(16.0));
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("Thank you for your report!").size(18.0).strong());
+                    ui.label(
+                        egui::RichText::new("It helps make Otter better.")
+                            .size(12.0)
+                            .color(p.muted),
+                    );
+                    ui.add_space(8.0);
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            self.report.thanks = None;
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
     fn render_report_window(&mut self, ctx: &egui::Context, p: &Palette) {
         self.render_consent_prompt(ctx, p);
+        self.render_thanks(ctx, p);
         if !self.report.window_open {
             return;
         }
@@ -1850,7 +1921,7 @@ impl OtterApp {
                         {
                             self.pen_override = None;
                             self.pen_error = None;
-                            let _ = self.worker.cmd_tx.send(Command::ScanPen(None));
+                            let _ = self.worker.cmd_tx.send(Command::RetryPen);
                         }
                     }
                     ui.add_space(6.0);

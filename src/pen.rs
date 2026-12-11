@@ -64,6 +64,12 @@ mod automount {
     /// Attached devices already tried (node#diskseq), and the last mount failure.
     static TRIED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
     static PROBLEM: Mutex<Option<String>> = Mutex::new(None);
+    /// A repair done while mounting, to tell the user once.
+    static REPAIRED: Mutex<Option<String>> = Mutex::new(None);
+
+    pub fn take_repair_note() -> Option<String> {
+        REPAIRED.lock().unwrap().take()
+    }
 
     pub fn forget() {
         *TRIED.lock().unwrap() = None;
@@ -72,6 +78,108 @@ mod automount {
 
     pub fn problem() -> Option<String> {
         PROBLEM.lock().unwrap().clone()
+    }
+
+    /// Calls udisks' Filesystem.Check / Filesystem.Repair on an unmounted
+    /// partition ("sde1"); both answer whether the filesystem is consistent
+    /// (after the repair, for Repair). Runs fsck.vfat as udisks; no root needed.
+    pub fn udisks_fs(dev: &str, method: &str) -> Result<bool, String> {
+        let obj = format!("/org/freedesktop/UDisks2/block_devices/{dev}");
+        let out = std::process::Command::new("busctl")
+            .args([
+                "call",
+                "--timeout=600",
+                "org.freedesktop.UDisks2",
+                &obj,
+                "org.freedesktop.UDisks2.Filesystem",
+                method,
+                "a{sv}",
+                "0",
+            ])
+            .output()
+            .map_err(|e| format!("could not run busctl ({e})"))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+        }
+        Ok(text.trim() == "b true")
+    }
+
+    /// Check, and repair when damaged, an unmounted pen partition. Returns a
+    /// note for the user when something was repaired.
+    pub fn check_and_repair(dev: &str) -> Result<Option<String>, String> {
+        match udisks_fs(dev, "Check")? {
+            true => Ok(None),
+            false => {
+                crate::diag::warn(format!("filesystem on /dev/{dev} is damaged; repairing"));
+                match udisks_fs(dev, "Repair")? {
+                    true => {
+                        crate::diag::info(format!("filesystem on /dev/{dev} repaired"));
+                        Ok(Some(
+                            "The pen's filesystem was damaged (an earlier write was cut off) and has been repaired."
+                                .to_string(),
+                        ))
+                    }
+                    false => Err(format!("the filesystem on /dev/{dev} could not be repaired")),
+                }
+            }
+        }
+    }
+
+    /// Repairs the pen mounted at (or containing) `path`: unmount, check and
+    /// repair, mount again. Returns the mount point after remounting.
+    pub fn repair_mounted(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+        let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+        let (node, mp) = mounts
+            .lines()
+            .filter_map(|l| {
+                let mut it = l.split(' ');
+                let node = it.next()?;
+                let mp = super::unescape_mount(it.next()?);
+                Some((node.to_string(), mp))
+            })
+            .filter(|(node, mp)| node.starts_with("/dev/") && path.starts_with(mp))
+            .max_by_key(|(_, mp)| mp.len())
+            .ok_or_else(|| format!("{} is not on a mounted device", path.display()))?;
+        let dev = node.trim_start_matches("/dev/").to_string();
+        let run = |args: &[&str]| -> Result<String, String> {
+            let o = std::process::Command::new("udisksctl")
+                .args(args)
+                .output()
+                .map_err(|e| format!("could not run udisksctl ({e})"))?;
+            if o.status.success() {
+                Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+            } else {
+                Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
+            }
+        };
+        crate::diag::warn(format!("repairing the filesystem of {node} (mounted at {mp})"));
+        // Mark it as tried so automount does not mount it again meanwhile.
+        if let Ok(seq) = fs::read_to_string(format!("/sys/class/block/{dev}/../diskseq")) {
+            TRIED
+                .lock()
+                .unwrap()
+                .get_or_insert_with(HashSet::new)
+                .insert(format!("{node}#{}", seq.trim()));
+        }
+        run(&["unmount", "--no-user-interaction", "-b", &node])
+            .map_err(|e| format!("could not unmount the pen for the repair: {e}"))?;
+        let repaired = check_and_repair(&dev);
+        let mounted = run(&["mount", "--no-user-interaction", "-b", &node]);
+        let note = repaired?;
+        let out = mounted.map_err(|e| format!("repaired, but could not mount the pen again: {e}"))?;
+        // "Mounted /dev/sde1 at /run/media/user/XXXX-XXXX"
+        let new_mp = out
+            .trim()
+            .rsplit_once(" at ")
+            .map(|(_, p)| std::path::PathBuf::from(p.trim_end_matches('.')))
+            .unwrap_or_else(|| std::path::PathBuf::from(&mp));
+        crate::diag::info(format!(
+            "pen filesystem {} and mounted again at {}",
+            if note.is_some() { "repaired" } else { "checked (no damage found)" },
+            new_mp.display()
+        ));
+        Ok(new_mp)
     }
 
     /// Mounts plugged-in but unmounted SONiX pen partitions through udisks, the
@@ -125,6 +233,13 @@ mod automount {
                     continue;
                 }
                 crate::diag::info(format!("automount: trying {node} (SONiX pen)"));
+                // A write cut off by a hanging pen can leave the FAT damaged; Linux then
+                // turns the pen read-only on the first write. Check before mounting.
+                match check_and_repair(&dev) {
+                    Ok(Some(note)) => *REPAIRED.lock().unwrap() = Some(note),
+                    Ok(None) => {}
+                    Err(e) => crate::diag::warn(format!("automount: filesystem check of {node} failed: {e}")),
+                }
                 let out = std::process::Command::new("udisksctl")
                     .args(["mount", "--no-user-interaction", "-b", &node])
                     .output();
@@ -236,6 +351,26 @@ impl Pen {
     pub fn retry_mount() {
         #[cfg(target_os = "linux")]
         automount::forget();
+    }
+
+    /// A note when Otter repaired a damaged pen filesystem while mounting it.
+    pub fn take_repair_note() -> Option<String> {
+        #[cfg(target_os = "linux")]
+        return automount::take_repair_note();
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
+    /// Repairs the filesystem of the pen holding `path` (unmount, fsck through
+    /// udisks, mount again). Linux only for now.
+    pub fn repair_at(path: &Path) -> std::result::Result<PathBuf, String> {
+        #[cfg(target_os = "linux")]
+        return automount::repair_mounted(path);
+        #[cfg(not(target_os = "linux"))]
+        Err(format!(
+            "automatic repair is not available on this system; check the pen's drive with your system's disk tool ({})",
+            path.display()
+        ))
     }
 
     /// Why a pen that is plugged in could not be mounted, if that happened.

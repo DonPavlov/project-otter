@@ -438,6 +438,13 @@ fn is_device_hiccup(e: &anyhow::Error) -> bool {
         })
 }
 
+fn is_read_only(e: &anyhow::Error) -> bool {
+    cfg!(unix)
+        && e.chain()
+            .filter_map(|c| c.downcast_ref::<std::io::Error>())
+            .any(|io| io.raw_os_error() == Some(30))
+}
+
 /// Adds a plain-language hint to pen write errors whose cause is the device.
 fn explain_pen_error(e: anyhow::Error) -> anyhow::Error {
     let read_only = e
@@ -464,9 +471,32 @@ pub fn copy_to_pen(
     sink: &dyn ProgressSink,
 ) -> Result<()> {
     let mut attempt = 1;
+    let mut repaired = false;
     loop {
         match copy_to_pen_once(src, dest, task_id, mid, sink) {
             Ok(()) => return Ok(()),
+            // Linux turned the pen read-only: its FAT is damaged (usually by an
+            // earlier write the pen cut off). Repair it once and start over.
+            Err(e) if is_read_only(&e) && !repaired && !sink.is_job_cancelled(mid) => {
+                repaired = true;
+                sink.set_phase(
+                    task_id,
+                    Phase::Retrying {
+                        attempt: 1,
+                        max: 1,
+                        reason: "pen filesystem damaged, repairing it".into(),
+                    },
+                );
+                crate::diag::warn(format!("pen went read-only writing {}: {e:#}", dest.display()));
+                match crate::pen::Pen::repair_at(dest) {
+                    Ok(_) => sink.warn("The pen's filesystem was damaged and has been repaired; writing again."),
+                    Err(r) => {
+                        let e = e.context(format!("repairing the pen's filesystem failed: {r}"));
+                        crate::diag::error(format!("{e:#}"));
+                        return Err(explain_pen_error(e));
+                    }
+                }
+            }
             Err(e)
                 if attempt < PEN_WRITE_ATTEMPTS
                     && is_device_hiccup(&e)

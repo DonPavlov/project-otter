@@ -32,6 +32,8 @@ pub struct ServerVersions {
 
 pub enum Command {
     ScanPen(Option<PathBuf>),
+    /// "Search again": also retry mounting pens automount already tried.
+    RetryPen,
     PollPen {
         current_root: Option<PathBuf>,
     },
@@ -249,13 +251,19 @@ impl Worker {
                                 }
                             });
                         }
-                        Command::ScanPen(override_path) => {
+                        cmd @ (Command::ScanPen(_) | Command::RetryPen) => {
                             let tx = msg_tx.clone();
                             let w = wake.clone();
                             let api_c = api.clone();
+                            let (override_path, retry) = match cmd {
+                                Command::ScanPen(p) => (p, false),
+                                _ => (None, true),
+                            };
                             tokio::spawn(async move {
                                 let snap = tokio::task::spawn_blocking(move || {
-                                    if override_path.is_none() {
+                                    // Only an explicit retry may re-mount a pen that was
+                                    // tried before (or unmounted on purpose since).
+                                    if retry {
                                         Pen::retry_mount();
                                     }
                                     scan_pen_blocking(override_path)

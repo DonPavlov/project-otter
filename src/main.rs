@@ -234,6 +234,14 @@ fn main() -> Result<()> {
     #[cfg(feature = "gui")]
     let cmd = cli.cmd.unwrap();
 
+    // Like other command-line tools, end quietly when the output pipe closes
+    // (`otter list | head`) instead of panicking on the failed write.
+    #[cfg(unix)]
+    // SAFETY: only resets SIGPIPE to its default action; no handler is installed.
+    unsafe {
+        let _ = nix::sys::signal::signal(nix::sys::signal::Signal::SIGPIPE, nix::sys::signal::SigHandler::SigDfl);
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
