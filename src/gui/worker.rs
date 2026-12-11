@@ -840,27 +840,31 @@ impl Worker {
                             let tx = msg_tx.clone();
                             let w = wake.clone();
                             tokio::spawn(async move {
-                                let cover_cache = sync::cache_dir().join("covers");
-                                let _ = std::fs::create_dir_all(&cover_cache);
-                                let cached = cover_cache.join(format!("{key}.png"));
-                                let bytes = if let Some(lp) = local_path.filter(|p| p.is_file()) {
-                                    std::fs::read(lp).ok()
-                                } else if cached.is_file() {
-                                    std::fs::read(&cached).ok()
+                                // The local cache comes first: reading the pen means slow USB
+                                // I/O, and the server means a download, on every start.
+                                let cached = cover_cache_path(&key);
+                                let (bytes, fresh) = if let Some(b) =
+                                    std::fs::read(&cached).ok().filter(|b| !b.is_empty())
+                                {
+                                    (Some(b), false)
+                                } else if let Some(lp) = local_path.filter(|p| p.is_file()) {
+                                    (std::fs::read(lp).ok(), true)
                                 } else if let Some(u) = url {
-                                    match api_c.get_bytes(&u).await {
-                                        Ok(b) => {
-                                            let _ = std::fs::write(&cached, &b);
-                                            Some(b)
-                                        }
-                                        Err(_) => None,
-                                    }
+                                    (api_c.get_bytes(&u).await.ok(), true)
                                 } else {
-                                    None
+                                    (None, false)
                                 };
                                 let Some(bytes) = bytes else { return };
                                 let decoded = tokio::task::spawn_blocking(move || {
                                     let img = image::load_from_memory(&bytes).ok()?;
+                                    // Cache only what decodes, never an error page; write via a
+                                    // temporary file so an interrupted write leaves nothing behind.
+                                    if fresh {
+                                        let tmp = cached.with_extension("png.part");
+                                        if std::fs::write(&tmp, &bytes).is_ok() {
+                                            let _ = std::fs::rename(&tmp, &cached);
+                                        }
+                                    }
                                     let thumb = img.thumbnail(140, 180).to_rgba8();
                                     let size = [thumb.width() as usize, thumb.height() as usize];
                                     Some((thumb.into_raw(), size))
@@ -966,6 +970,13 @@ fn make_sink(
         }
     });
     Arc::new(ChannelSink::new(ptx, cancel, cancelled_mids, Some(wake)))
+}
+
+/// Where a book's cover is cached, keyed by MID: `<cache>/otter/covers/<mid>.png`.
+pub fn cover_cache_path(key: &str) -> PathBuf {
+    let dir = sync::cache_dir().join("covers");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("{key}.png"))
 }
 
 fn scan_pen_blocking(override_path: Option<PathBuf>) -> Result<Option<PenSnapshot>, String> {

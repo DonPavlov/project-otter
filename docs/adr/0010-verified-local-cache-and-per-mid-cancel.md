@@ -30,3 +30,9 @@ the deleted book back onto the pen.
 ## Consequences
 - Reinstalling cached books is instant and cryptographically verified end-to-end onto the pen.
 - Deleting a book during a sync never races with an in-flight update for that book.
+
+## Covers
+Book covers are cached as `<cache>/otter/covers/<MID>.png` and always read from there first. A cover
+read from the pen or downloaded from the server is cached once, only after it decodes as an image,
+via a temporary file and rename. This avoids slow USB reads and repeated downloads on every start,
+and lets Kondoo-only catalog entries show a cover once one is cached. "Clear Cache" keeps covers.

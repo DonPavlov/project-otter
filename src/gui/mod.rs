@@ -416,7 +416,9 @@ impl OtterApp {
         if self.covers.contains_key(key) || self.covers_requested.contains(key) {
             return;
         }
-        if local_path.is_none() && url.is_none() {
+        // Without a source, only a cover cached earlier (from the pen or the
+        // server) can be shown, e.g. for Kondoo books.
+        if local_path.is_none() && url.is_none() && !worker::cover_cache_path(key).is_file() {
             return;
         }
         self.covers_requested.insert(key.to_string());
@@ -2585,9 +2587,8 @@ impl OtterApp {
 
         egui::ScrollArea::vertical().show_rows(ui, 76.0, filtered.len(), |ui, range| {
             for e in &filtered[range] {
-                if let Some((m, _)) = &e.tessloff {
-                    self.request_cover(&e.mid, None, Some(m.png_url()));
-                }
+                let url = e.tessloff.as_ref().map(|(m, _)| m.png_url());
+                self.request_cover(&e.mid, None, url);
                 let installed = on_pen.contains(&e.mid);
                 card_frame(p)
                     .inner_margin(egui::Margin::symmetric(12, 8))
