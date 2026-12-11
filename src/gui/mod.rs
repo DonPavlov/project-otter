@@ -124,6 +124,7 @@ struct ReportUi {
     note: String,
     preview: String,
     screenshot: Option<Vec<u8>>,
+    shot_tex: Option<egui::TextureHandle>,
     saved_dir: Option<PathBuf>,
     status: Option<(bool, String)>,
     /// A report waiting for the one-time "send automatically?" answer.
@@ -171,6 +172,16 @@ struct LogLine {
     time: String,
     level: LogLevel,
     text: String,
+}
+
+/// Starts the updated program and ends this one. The pen goes back to
+/// read-only first, so it is safe to unplug while Otter restarts.
+fn restart_into(exe: &std::path::Path) {
+    crate::pen::Pen::settle();
+    match std::process::Command::new(exe).spawn() {
+        Ok(_) => std::process::exit(0),
+        Err(e) => crate::diag::error(format!("could not start {}: {e}", exe.display())),
+    }
 }
 
 fn report_title(error: &str) -> String {
@@ -256,16 +267,41 @@ pub fn run(
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Project Otter",
-        options,
-        Box::new(move |cc| Ok(Box::new(OtterApp::new(cc, cfg, initial_pen)))),
-    )
-    .map_err(|e| anyhow::anyhow!("GUI error: {e}"))
+    // Windows: wgpu (DirectX/Vulkan) first, OpenGL if that fails. Elsewhere: OpenGL.
+    #[cfg(windows)]
+    let renderers = [eframe::Renderer::Wgpu, eframe::Renderer::Glow];
+    #[cfg(not(windows))]
+    let renderers = [eframe::Renderer::Glow];
+    let mut last_err = String::new();
+    for renderer in renderers {
+        let options = eframe::NativeOptions {
+            viewport: viewport.clone(),
+            renderer,
+            ..Default::default()
+        };
+        let (cfg, initial_pen) = (cfg.clone(), initial_pen.clone());
+        // Some renderers panic instead of failing when the graphics driver lacks a mode.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            eframe::run_native(
+                "Project Otter",
+                options,
+                Box::new(move |cc| Ok(Box::new(OtterApp::new(cc, cfg, initial_pen)))),
+            )
+        }));
+        match res {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => last_err = e.to_string(),
+            Err(p) => {
+                last_err = p
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_else(|| "the window could not be created".into())
+            }
+        }
+        crate::diag::warn(format!("GUI with {renderer:?} renderer failed: {last_err}"));
+    }
+    Err(anyhow::anyhow!("could not open the window: {last_err}"))
 }
 
 struct OtterApp {
@@ -317,6 +353,8 @@ struct OtterApp {
     app_update: Option<UpdateInfo>,
     app_update_status: Option<String>,
     app_updated_path: Option<PathBuf>,
+    /// "Update now" was clicked: waiting for transfers to stop, then installing.
+    app_update_pending: Option<UpdateInfo>,
 
     #[cfg(feature = "ble")]
     ble_running: bool,
@@ -399,6 +437,7 @@ impl OtterApp {
             app_update: None,
             app_update_status: None,
             app_updated_path: None,
+            app_update_pending: None,
             #[cfg(feature = "ble")]
             ble_running: false,
             #[cfg(feature = "ble")]
@@ -558,9 +597,10 @@ impl OtterApp {
             p.tbd.retain(|m| m != &book.mid);
         }
         if let Some(pl) = &mut self.plan {
-            pl.tess
-                .jobs
-                .retain(|j| j.tbd_mid.as_deref() != Some(book.mid.as_str()));
+            pl.tess.jobs.retain(|j| {
+                j.tbd_mid.as_deref() != Some(book.mid.as_str())
+                    && !j.label.starts_with(&format!("{} ", book.mid))
+            });
             pl.kondoo.retain(|(it, _)| it.mid != book.mid);
         }
         self.confirm_delete_mid = None;
@@ -706,7 +746,12 @@ impl OtterApp {
                             .worker
                             .cmd_tx
                             .send(Command::ScanPen(self.pen_override.clone()));
-                        if self.pen.is_some() && !self.has_active_tasks() {
+                        // Only installs change what the servers have to offer for this pen.
+                        let installed = matches!(
+                            title.as_str(),
+                            "Pen sync" | "Install" | "Import book" | "Import files"
+                        );
+                        if installed && self.pen.is_some() && !self.has_active_tasks() {
                             self.trigger_check_updates(false);
                         }
                     }
@@ -748,13 +793,13 @@ impl OtterApp {
                 },
                 WorkerMsg::AppUpdateApplied(res) => match res {
                     Ok(path) => {
+                        crate::diag::info(format!("updated {}, restarting", path.display()));
+                        restart_into(&path);
+                        // Only reached when the new version could not be started.
                         self.app_updated_path = Some(path.clone());
                         self.banner = Some((
                             true,
-                            format!(
-                                "Updated binary at {} - restart to use new version",
-                                path.display()
-                            ),
+                            "Updated. Start Project Otter again to use the new version.".into(),
                             Instant::now(),
                         ));
                     }
@@ -983,6 +1028,11 @@ impl eframe::App for OtterApp {
         let p = apply_theme(ctx, self.dark_mode);
         self.poll_messages(ctx);
         self.handle_screenshots(ctx);
+        if !self.has_active_tasks()
+            && let Some(info) = self.app_update_pending.take()
+        {
+            let _ = self.worker.cmd_tx.send(Command::ApplyAppUpdate { info });
+        }
         self.handle_dropped_files(ctx);
 
         if self.has_active_tasks() || self.plan_loading || self.catalog_loading {
@@ -1138,6 +1188,7 @@ impl OtterApp {
         match purpose {
             CaptureFor::Manual => {
                 self.report.screenshot = png;
+                self.report.shot_tex = None;
                 self.report.title = self.default_report_title();
                 self.report.preview = self.build_report(&self.report.note.clone());
                 self.report.saved_dir = None;
@@ -1567,14 +1618,43 @@ impl OtterApp {
                     self.report.preview = self.build_report(&self.report.note.clone());
                 }
                 ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Sent as report.md (below), with otter.log (debug log) and screenshot.png attached. \
-                         Home folder and user name are removed.",
-                    )
-                    .size(11.5)
-                    .color(p.muted),
-                );
+                // What goes along: the screenshot (shown small), the debug log and report.md.
+                if self.report.shot_tex.is_none()
+                    && let Some(img) = self
+                        .report
+                        .screenshot
+                        .as_deref()
+                        .and_then(|b| image::load_from_memory(b).ok())
+                {
+                    let img = img.thumbnail(320, 200).to_rgba8();
+                    let size = [img.width() as usize, img.height() as usize];
+                    self.report.shot_tex = Some(ui.ctx().load_texture(
+                        "report-shot",
+                        egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()),
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+                ui.horizontal(|ui| {
+                    if let Some(tex) = &self.report.shot_tex {
+                        ui.add(egui::Image::new((tex.id(), tex.size_vec2())).corner_radius(6.0))
+                            .on_hover_text("screenshot.png: the Otter window when you opened this report");
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("Attached").strong());
+                        ui.label(if self.report.screenshot.is_some() {
+                            "✔ screenshot.png"
+                        } else {
+                            "✘ no screenshot (could not capture the window)"
+                        });
+                        ui.label("✔ otter.log (debug log)");
+                        ui.label("✔ report.md (below)");
+                        ui.label(
+                            egui::RichText::new("Home folder and user name are removed.")
+                                .size(11.5)
+                                .color(p.muted),
+                        );
+                    });
+                });
                 egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut self.report.preview.as_str())
@@ -1593,7 +1673,18 @@ impl OtterApp {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let body = self.report.preview.clone();
-                    let title = self.report.title.clone();
+                    // Without an error, name it after the user's words, not "Problem report".
+                    let note = self.report.note.trim();
+                    let title = if self.report.title == "Problem report" && !note.is_empty() {
+                        let first = note.lines().next().unwrap_or(note);
+                        let mut t: String = first.chars().take(80).collect();
+                        if first.chars().count() > 80 {
+                            t.push('…');
+                        }
+                        format!("Feedback: {t}")
+                    } else {
+                        self.report.title.clone()
+                    };
                     if ui
                         .add(primary_button(p, "Send report"))
                         .on_hover_text("Sends this report with its attachments to the developer (Sentry, EU)")
@@ -1795,6 +1886,11 @@ impl OtterApp {
                     if let Some(pen) = &self.pen.clone() {
                         ui.horizontal(|ui| {
                             pill(ui, "CONNECTED", p.success, p.success_soft);
+                            if crate::pen::Pen::writing() {
+                                pill(ui, "Writing, don't unplug", p.danger, p.danger_soft);
+                            } else if crate::pen::Pen::mounted_read_only(&pen.root) == Some(true) {
+                                pill(ui, "Safe to unplug", p.success, p.success_soft);
+                            }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button("Rescan").clicked() {
                                     let _ = self.worker.cmd_tx.send(Command::ScanPen(self.pen_override.clone()));
@@ -3631,15 +3727,32 @@ impl OtterApp {
                     if !info.notes.trim().is_empty() {
                         ui.add(egui::Label::new(egui::RichText::new(&info.notes).size(12.0).color(p.text)).wrap());
                     }
-                    if ui.add(primary_button(p, &format!("Install v{}", info.latest))).clicked() {
-                        let _ = self.worker.cmd_tx.send(Command::ApplyAppUpdate { info });
+                    let waiting = self.app_update_pending.is_some();
+                    if ui
+                        .add_enabled(!waiting, primary_button(p, &format!("Update now to v{}", info.latest)))
+                        .on_hover_text("Stops running transfers, installs the update and restarts Otter")
+                        .clicked()
+                    {
+                        if self.has_active_tasks() {
+                            self.worker.cancel_active();
+                        }
+                        self.app_update_pending = Some(info);
+                    }
+                    if waiting {
+                        ui.label(
+                            egui::RichText::new(if self.has_active_tasks() {
+                                "Stopping transfers…"
+                            } else {
+                                "Downloading the update…"
+                            })
+                            .color(p.muted),
+                        );
                     }
                 }
-                if let Some(path) = &self.app_updated_path {
+                if let Some(path) = self.app_updated_path.clone() {
                     ui.add_space(6.0);
                     if ui.add(primary_button(p, "Restart Project Otter")).clicked() {
-                        let _ = std::process::Command::new(path).spawn();
-                        std::process::exit(0);
+                        restart_into(&path);
                     }
                 }
             });

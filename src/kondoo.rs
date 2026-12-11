@@ -56,11 +56,7 @@ pub async fn scrape(api: &Client) -> Result<Vec<(String, String, String)>> {
         let mid = mid5(&c[2]);
         let text = tag.replace_all(&c[3], " ");
         let text = decode_entities(&text.split_whitespace().collect::<Vec<_>>().join(" "));
-        let title = text
-            .trim_end_matches("Jetzt downloaden")
-            .trim_end_matches(" Neu")
-            .trim()
-            .to_string();
+        let title = clean_title(&text);
         match out.iter_mut().find(|(u, _, _)| *u == url) {
             Some(e) => {
                 e.2.push_str(" / ");
@@ -73,6 +69,20 @@ pub async fn scrape(api: &Client) -> Result<Vec<(String, String, String)>> {
         bail!("no book zips found on {PAGE}; the page layout may have changed");
     }
     Ok(out)
+}
+
+/// Link text minus the page's button and badge ("Jetzt downloaden", "Neu"), in any order.
+fn clean_title(text: &str) -> String {
+    let mut t = text.trim();
+    loop {
+        let before = t;
+        for suffix in ["Jetzt downloaden", "Neu"] {
+            t = t.strip_suffix(suffix).unwrap_or(t).trim_end();
+        }
+        if t == before {
+            return t.to_string();
+        }
+    }
 }
 
 fn decode_entities(s: &str) -> String {
@@ -333,7 +343,7 @@ pub async fn install(
     let lm_hash = crc32fast::hash(item.last_modified.as_bytes());
     let zip_path = cache.join(format!("kondoo_{}_{lm_hash:08x}.zip", item.mid));
     let dl_id = sink.start(
-        format!("DL: {} {}", item.mid, item.title),
+        format!("Downloading {}", item.title),
         item.zip_len,
         Phase::Connecting,
         url_host(&item.url),
@@ -371,7 +381,7 @@ pub async fn install(
 
         // Stage 1: extract & verify CRC32 locally on fast SSD.
         let ext_id = sink_copy.start(
-            format!("Extract: {mid_owned} {title}"),
+            format!("Unpacking {title}"),
             total,
             Phase::ExtractingZip,
             None,
@@ -448,9 +458,11 @@ pub async fn install(
                 }
                 let dest = book_dir.join(base);
                 let label = if base.ends_with(".kii") {
-                    format!("Pen: {mid_owned} {title}")
+                    format!("Copying {title} to the pen")
+                } else if base.ends_with(".png") {
+                    format!("Copying the cover of {title} to the pen")
                 } else {
-                    format!("Pen: {base}")
+                    format!("Copying the book info of {title} to the pen")
                 };
                 let pen_id = sink_copy.start(label, 0, Phase::WritingToPen, None);
                 match crate::sync::copy_to_pen(src, &dest, pen_id, Some(&mid_owned), sink_copy.as_ref()) {
@@ -478,6 +490,13 @@ pub async fn install(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn clean_title_strips_button_and_badge_in_any_order() {
+        assert_eq!(super::clean_title("BOOKii Liederbuch JESUS Jetzt downloaden Neu"), "BOOKii Liederbuch JESUS");
+        assert_eq!(super::clean_title("Ramis größter Schatz Jetzt downloaden"), "Ramis größter Schatz");
+        assert_eq!(super::clean_title("Hurra! Jetzt bin ich Schulkind!"), "Hurra! Jetzt bin ich Schulkind!");
+    }
     use super::*;
 
     fn push_cd_entry(buf: &mut Vec<u8>, name: &str, crc: u32, size: u32) {

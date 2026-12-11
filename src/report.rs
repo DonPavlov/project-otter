@@ -74,6 +74,14 @@ pub fn send(r: Report) -> Option<String> {
     let id = sentry::with_scope(
         |scope| {
             scope.set_tag("report.kind", if r.manual { "manual" } else { "auto" });
+            // Each hand-sent report is its own issue; errors still group by default.
+            if r.manual {
+                let id = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos().to_string())
+                    .unwrap_or_default();
+                scope.set_fingerprint(Some(&["manual-report", id.as_str()]));
+            }
             scope.add_attachment(sentry::protocol::Attachment {
                 buffer: r.markdown.into_bytes(),
                 filename: "report.md".into(),
@@ -128,6 +136,7 @@ pub fn redact(text: &str) -> String {
 }
 
 pub fn system_info() -> String {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut s = format!(
         "- Otter: v{}\n- OS: {} ({})\n",
         env!("CARGO_PKG_VERSION"),

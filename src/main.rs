@@ -186,6 +186,19 @@ fn detach_explorer_console() {
     }
 }
 
+/// A message box, since a double-clicked exe has no console to show errors in.
+#[cfg(all(windows, feature = "gui"))]
+fn error_box(text: &str) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(hwnd: *mut core::ffi::c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    }
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (text, caption) = (wide(text), wide("Project Otter"));
+    // MB_OK | MB_ICONERROR
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x10) };
+}
+
 fn confirm(q: &str) -> bool {
     use std::io::Write;
     print!("{q} [y/N] ");
@@ -211,6 +224,11 @@ fn print_full(p: &sync::FullPlan) {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // The previous exe, renamed aside by a self-update (Windows cannot replace a running exe).
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::fs::remove_file(exe.with_extension("exe.old"));
+    }
     // Before any thread or runtime starts, so they all report to the same hub.
     let _sentry = report::init(updater::AppConfig::load().error_reports);
 
@@ -222,6 +240,11 @@ fn main() -> Result<()> {
         let res = gui::run(cli.pen, cli.connections);
         if let Err(e) = &res {
             diag::error(format!("GUI exited with error: {e:#}"));
+            #[cfg(windows)]
+            error_box(&format!(
+                "Project Otter could not start.\n\n{e:#}\n\nDetails are in {}",
+                diag::path().display()
+            ));
         }
         return res;
     }
@@ -247,6 +270,8 @@ fn main() -> Result<()> {
         .build()?;
     diag::init("cli");
     let res = rt.block_on(run_cli(cli.pen, cli.connections.unwrap_or(4), cmd));
+    // Leave the pen read-only, so it can be unplugged right away.
+    Pen::settle();
     if let Err(e) = &res {
         diag::error(format!("command failed: {e:#}"));
         // Sent only when the user agreed to automatic reports (in the GUI).
@@ -350,6 +375,7 @@ async fn run_cli(pen_arg: Option<PathBuf>, connections: usize, cmd: Cmd) -> Resu
             if dry_run || p.total_jobs() == 0 {
                 return Ok(());
             }
+            let _w = Pen::write_guard(&pen.root).map_err(anyhow::Error::msg)?;
             let n = p.total_jobs();
             let ok = sync::run(
                 &pen,
@@ -409,6 +435,7 @@ async fn run_cli(pen_arg: Option<PathBuf>, connections: usize, cmd: Cmd) -> Resu
             keep_cache,
         } => {
             let pen = open_pen(&pen_arg)?;
+            let _w = Pen::write_guard(&pen.root).map_err(anyhow::Error::msg)?;
             let idx = index::build(&api, false, true).await?;
             let wanted: Vec<String> = if mids.iter().any(|m| m == "kondoo") {
                 idx.iter()
@@ -461,6 +488,7 @@ async fn run_cli(pen_arg: Option<PathBuf>, connections: usize, cmd: Cmd) -> Resu
         }
         Cmd::Remove { mids, yes } => {
             let pen = open_pen(&pen_arg)?;
+            let _w = Pen::write_guard(&pen.root).map_err(anyhow::Error::msg)?;
             let want: BTreeSet<String> = mids.iter().map(|m| mid5(m)).collect();
             let books: Vec<_> = pen
                 .books()?
@@ -487,6 +515,7 @@ async fn run_cli(pen_arg: Option<PathBuf>, connections: usize, cmd: Cmd) -> Resu
         }
         Cmd::Clean { yes } => {
             let pen = open_pen(&pen_arg)?;
+            let _w = Pen::write_guard(&pen.root).map_err(anyhow::Error::msg)?;
             let junk = pen.junk_files();
             if junk.is_empty() {
                 println!("nothing to clean");
@@ -566,6 +595,7 @@ async fn run_cli(pen_arg: Option<PathBuf>, connections: usize, cmd: Cmd) -> Resu
                             if pick.is_empty() {
                                 println!("nothing to restore");
                             } else {
+                                let _w = Pen::write_guard(&pen.root).map_err(anyhow::Error::msg)?;
                                 let out = lib.restore(&pen, &pick, replace, &progress::CliSink::new())?;
                                 println!("{}", out.summary("restored"));
                             }

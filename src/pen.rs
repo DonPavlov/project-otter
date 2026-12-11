@@ -71,6 +71,143 @@ mod automount {
         REPAIRED.lock().unwrap().take()
     }
 
+    /// Marker for a pen partition Otter mounted itself, per plug-in (diskseq),
+    /// shared by every Otter process (GUI and CLI). Only these are switched
+    /// between read-only and writable; a pen mounted by the user is left alone.
+    fn owned_marker(node: &str) -> Option<std::path::PathBuf> {
+        let dev = node.trim_start_matches("/dev/");
+        let seq = fs::read_to_string(format!("/sys/class/block/{dev}/../diskseq")).ok()?;
+        let dir = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir).join("otter");
+        fs::create_dir_all(&dir).ok()?;
+        Some(dir.join(format!("owned-{dev}-{}", seq.trim())))
+    }
+
+    fn mark_owned(node: &str) {
+        if let Some(m) = owned_marker(node) {
+            let _ = fs::write(m, b"");
+        }
+    }
+
+    struct Writers {
+        active: usize,
+        last_release: Option<std::time::Instant>,
+    }
+    static WRITERS: Mutex<Writers> = Mutex::new(Writers { active: 0, last_release: None });
+
+    /// Mount options and device of the mount holding `path`.
+    fn mount_of(path: &std::path::Path) -> Option<(String, String, bool)> {
+        let mounts = fs::read_to_string("/proc/self/mounts").ok()?;
+        mounts
+            .lines()
+            .filter_map(|l| {
+                let mut it = l.split(' ');
+                let node = it.next()?.to_string();
+                let mp = super::unescape_mount(it.next()?);
+                let _fs = it.next()?;
+                let ro = it.next()?.split(',').any(|o| o == "ro");
+                Some((node, mp, ro))
+            })
+            .filter(|(node, mp, _)| node.starts_with("/dev/") && path.starts_with(mp))
+            .max_by_key(|(_, mp, _)| mp.len())
+    }
+
+    fn owned(node: &str) -> bool {
+        owned_marker(node).is_some_and(|m| m.exists())
+    }
+
+    /// Unmounts and mounts again, writable or read-only. Retries while busy
+    /// (a cover or folder still being read).
+    fn remount(node: &str, read_only: bool) -> Result<(), String> {
+        let run = |args: &[&str]| -> Result<(), String> {
+            let o = std::process::Command::new("udisksctl")
+                .args(args)
+                .output()
+                .map_err(|e| format!("could not run udisksctl ({e})"))?;
+            if o.status.success() {
+                Ok(())
+            } else {
+                Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
+            }
+        };
+        let mut last = String::new();
+        for _ in 0..5 {
+            match run(&["unmount", "--no-user-interaction", "-b", node]) {
+                Ok(()) => {
+                    last.clear();
+                    break;
+                }
+                Err(e) => {
+                    last = e;
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                }
+            }
+        }
+        if !last.is_empty() {
+            return Err(format!("could not unmount {node}: {last}"));
+        }
+        let mut args = vec!["mount", "--no-user-interaction"];
+        if read_only {
+            args.extend(["-o", "ro"]);
+        }
+        args.extend(["-b", node]);
+        run(&args)?;
+        crate::diag::info(format!(
+            "{node} mounted {}",
+            if read_only { "read-only (safe to unplug)" } else { "writable" }
+        ));
+        Ok(())
+    }
+
+    /// Makes the pen holding `path` writable for as long as the guard lives.
+    pub fn begin_write(path: &std::path::Path) -> Result<(), String> {
+        WRITERS.lock().unwrap().active += 1;
+        if let Some((node, _, true)) = mount_of(path)
+            && owned(&node)
+            && let Err(e) = remount(&node, false)
+        {
+            end_write();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn end_write() {
+        let mut w = WRITERS.lock().unwrap();
+        w.active = w.active.saturating_sub(1);
+        w.last_release = Some(std::time::Instant::now());
+    }
+
+    pub fn writing() -> bool {
+        WRITERS.lock().unwrap().active > 0
+    }
+
+    /// Switches idle pens Otter mounted back to read-only, a few seconds after
+    /// the last write (`now` skips the wait, for the CLI at exit).
+    pub fn settle_idle(now: bool) {
+        {
+            let w = WRITERS.lock().unwrap();
+            if w.active > 0 {
+                return;
+            }
+            if !now && w.last_release.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3)) {
+                return;
+            }
+        }
+        let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+        for line in mounts.lines() {
+            let mut it = line.split(' ');
+            let (Some(node), Some(_), Some(_), Some(opts)) = (it.next(), it.next(), it.next(), it.next()) else {
+                continue;
+            };
+            if owned(node) && !opts.split(',').any(|o| o == "ro") {
+                // Data is on the pen already (every file is synced); this clears the dirty flag.
+                if let Err(e) = remount(node, true) {
+                    crate::diag::warn(format!("could not switch {node} back to read-only: {e}"));
+                }
+            }
+        }
+    }
+
     pub fn forget() {
         *TRIED.lock().unwrap() = None;
         *PROBLEM.lock().unwrap() = None;
@@ -240,11 +377,16 @@ mod automount {
                     Ok(None) => {}
                     Err(e) => crate::diag::warn(format!("automount: filesystem check of {node} failed: {e}")),
                 }
+                // Read-only while idle: Linux marks a writable FAT volume dirty until it is
+                // unmounted, so a pen pulled out while mounted rw needs a repair elsewhere.
                 let out = std::process::Command::new("udisksctl")
-                    .args(["mount", "--no-user-interaction", "-b", &node])
+                    .args(["mount", "--no-user-interaction", "-o", "ro", "-b", &node])
                     .output();
                 *PROBLEM.lock().unwrap() = match out {
-                    Ok(o) if o.status.success() => None,
+                    Ok(o) if o.status.success() => {
+                        mark_owned(&node);
+                        None
+                    }
                     Ok(o) => Some(format!(
                         "Pen found at {node} but mounting failed: {}",
                         String::from_utf8_lossy(&o.stderr).trim()
@@ -262,6 +404,17 @@ mod automount {
         if !seen_pen {
             *PROBLEM.lock().unwrap() = None;
         }
+        settle_idle(false);
+    }
+}
+
+/// Held while writing to a pen; see `Pen::write_guard`.
+pub struct WriteGuard(());
+
+impl Drop for WriteGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        automount::end_write();
     }
 }
 
@@ -351,6 +504,50 @@ impl Pen {
     pub fn retry_mount() {
         #[cfg(target_os = "linux")]
         automount::forget();
+    }
+
+    /// Makes the pen writable until the returned guard is dropped (Linux, pens
+    /// Otter mounted). Idle pens stay read-only, so unplugging is always safe.
+    pub fn write_guard(path: &Path) -> std::result::Result<WriteGuard, String> {
+        #[cfg(target_os = "linux")]
+        automount::begin_write(path)?;
+        #[cfg(not(target_os = "linux"))]
+        let _ = path;
+        Ok(WriteGuard(()))
+    }
+
+    /// Whether Otter is writing to a pen right now.
+    pub fn writing() -> bool {
+        #[cfg(target_os = "linux")]
+        return automount::writing();
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    /// Whether the pen at `root` is mounted read-only right now (None: unknown).
+    pub fn mounted_read_only(root: &Path) -> Option<bool> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = root;
+            None
+        }
+        #[cfg(target_os = "linux")]
+        let mounts = fs::read_to_string("/proc/self/mounts").ok()?;
+        #[cfg(target_os = "linux")]
+        mounts.lines().find_map(|l| {
+            let mut it = l.split(' ');
+            let _node = it.next()?;
+            let mp = unescape_mount(it.next()?);
+            let _fs = it.next()?;
+            let opts = it.next()?;
+            (Path::new(&mp) == root).then(|| opts.split(',').any(|o| o == "ro"))
+        })
+    }
+
+    /// Switches idle pens back to read-only now (CLI, before exiting).
+    pub fn settle() {
+        #[cfg(target_os = "linux")]
+        automount::settle_idle(true);
     }
 
     /// A note when Otter repaired a damaged pen filesystem while mounting it.

@@ -380,6 +380,10 @@ impl Worker {
                             let sink =
                                 make_sink(tx.clone(), c_flag.clone(), mids_bg.clone(), w.clone());
                             tokio::spawn(async move {
+                                let _w = {
+                                    let p = pen.clone();
+                                    tokio::task::spawn_blocking(move || write_guard(&p)).await.ok().flatten()
+                                };
                                 let total = plan.total_jobs();
                                 let res: Result<usize, String> = async {
                                     let p = Pen::open(pen).map_err(|e| format!("{e:#}"))?;
@@ -450,6 +454,10 @@ impl Worker {
                             let sink =
                                 make_sink(tx.clone(), c_flag.clone(), mids_bg.clone(), w.clone());
                             tokio::spawn(async move {
+                                let _w = {
+                                    let p = pen.clone();
+                                    tokio::task::spawn_blocking(move || write_guard(&p)).await.ok().flatten()
+                                };
                                 let res: Result<(usize, usize), String> = async {
                                     let p = Pen::open(pen).map_err(|e| format!("{e:#}"))?;
                                     let mut tess = BTreeSet::new();
@@ -554,6 +562,7 @@ impl Worker {
                             let tx = msg_tx.clone();
                             let w = wake.clone();
                             tokio::task::spawn_blocking(move || {
+                                let _w = write_guard(&pen);
                                 let cache = sync::cache_dir();
                                 if let Ok(rd) = std::fs::read_dir(&cache) {
                                     for e in rd.flatten() {
@@ -593,6 +602,7 @@ impl Worker {
                             let tx = msg_tx.clone();
                             let w = wake.clone();
                             tokio::task::spawn_blocking(move || {
+                                let _w = write_guard(&pen);
                                 let res = Pen::open(pen).and_then(|p| p.remove_from_tbd(&mid));
                                 let _ = tx.send(WorkerMsg::ActionFinished {
                                     title: "Dismiss requested book".into(),
@@ -610,6 +620,7 @@ impl Worker {
                             let tx = msg_tx.clone();
                             let w = wake.clone();
                             tokio::task::spawn_blocking(move || {
+                                let _w = write_guard(&pen);
                                 let res = Pen::open(pen).and_then(|p| {
                                     let junk = p.junk_files();
                                     let n = junk.len();
@@ -695,6 +706,7 @@ impl Worker {
                                 w.clone(),
                             );
                             tokio::task::spawn_blocking(move || {
+                                let _w = write_guard(&pen);
                                 let id = sink.start(
                                     format!("Copying {} audio file(s) to pen", files.len()),
                                     files.len() as u64,
@@ -737,6 +749,7 @@ impl Worker {
                             let tx = msg_tx.clone();
                             let w = wake.clone();
                             tokio::task::spawn_blocking(move || {
+                                let _w = write_guard(&pen);
                                 let res = Pen::open(pen).and_then(|p| p.delete_music(&path));
                                 let _ = tx.send(WorkerMsg::ActionFinished {
                                     title: "Delete audio".into(),
@@ -763,6 +776,7 @@ impl Worker {
                                 w.clone(),
                             );
                             tokio::task::spawn_blocking(move || {
+                                let _w = write_guard(&pen);
                                 let id = sink.start(
                                     format!("Importing {} local file(s) to pen", files.len()),
                                     files.len() as u64,
@@ -810,6 +824,7 @@ impl Worker {
                                 w.clone(),
                             );
                             tokio::task::spawn_blocking(move || {
+                                let _w = write_guard(&pen);
                                 let total_items = (music.len() + books.len()) as u64;
                                 let id = sink.start(
                                     format!("Importing {total_items} dropped file(s) to pen"),
@@ -931,6 +946,7 @@ impl Worker {
                             let w = wake.clone();
                             let sink = make_sink(tx.clone(), Arc::new(AtomicBool::new(false)), mids_bg.clone(), w.clone());
                             tokio::task::spawn_blocking(move || {
+                                let _w = write_guard(&pen);
                                 let res = (|| -> anyhow::Result<String> {
                                     let pen = Pen::open(pen)?;
                                     let lib = crate::recordings::Library::open(&dir)?;
@@ -1049,6 +1065,17 @@ fn make_sink(
         }
     });
     Arc::new(ChannelSink::new(ptx, cancel, cancelled_mids, Some(wake)))
+}
+
+/// Keeps the pen writable while a job writes to it (idle pens stay read-only).
+fn write_guard(pen: &std::path::Path) -> Option<crate::pen::WriteGuard> {
+    match Pen::write_guard(pen) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            crate::diag::warn(format!("could not make the pen writable: {e}"));
+            None
+        }
+    }
 }
 
 fn send_recordings_result(tx: &mpsc::Sender<WorkerMsg>, title: &str, res: anyhow::Result<String>, rescan_pen: bool) {

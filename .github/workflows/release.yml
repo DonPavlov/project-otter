@@ -110,8 +110,21 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      # Release notes: this version's section of CHANGELOG.md (also shown in the in-app updater).
+      - name: Release notes from CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ver="${GITHUB_REF_NAME#v}"
+          gh api "repos/${GITHUB_REPOSITORY}/contents/CHANGELOG.md?ref=${GITHUB_REF_NAME}" \
+            -H "Accept: application/vnd.github.raw" > CHANGELOG.md || true
+          awk -v v="$ver" '$0 ~ "^## "v" " {p=1; next} /^## / && p {exit} p' CHANGELOG.md \
+            | sed -e '/./,$!d' > notes.md
+          [ -s notes.md ] || echo "See the commits for this release." > notes.md
+          cat notes.md
+
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: notes.md
           files: artifacts/*

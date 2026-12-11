@@ -34,6 +34,16 @@ pub struct Job {
     pub delete_ext: Option<String>,
 }
 
+impl Job {
+    /// The label without its leading MID ("09537 Title" -> "Title").
+    pub fn title(&self) -> &str {
+        match self.label.split_once(' ') {
+            Some((mid, rest)) if mid.chars().all(|c| c.is_ascii_digit()) => rest,
+            _ => &self.label,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Plan {
     pub jobs: Vec<Job>,
@@ -678,9 +688,9 @@ pub async fn run(
                 }
                 let name = f.dest.file_name().unwrap().to_string_lossy().to_string();
                 let label = if name.ends_with(".png") {
-                    format!("Cover: {}", job.label)
+                    format!("Downloading the cover of {}", job.title())
                 } else {
-                    format!("DL: {}", job.label)
+                    format!("Downloading {}", job.title())
                 };
                 let id = sink.start(label, 0, Phase::Connecting, url_host(&f.url));
                 let local = cache.join(&f.cache_name);
@@ -757,9 +767,9 @@ pub async fn run(
                     }
                     let name = dest.file_name().unwrap().to_string_lossy().to_string();
                     let label = if name.ends_with(".png") {
-                        format!("Pen cover: {}", job.label)
+                        format!("Copying the cover of {} to the pen", job.title())
                     } else {
-                        format!("Pen: {}", job.label)
+                        format!("Copying {} to the pen", job.title())
                     };
                     let id = sink_writer.start(label, 0, Phase::WritingToPen, None);
                     match copy_to_pen(src, dest, id, mid, sink_writer.as_ref()) {
