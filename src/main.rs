@@ -185,11 +185,17 @@ fn detach_explorer_console() {
     unsafe extern "system" {
         fn GetConsoleProcessList(list: *mut u32, max_count: u32) -> u32;
         fn FreeConsole() -> i32;
+        fn SetStdHandle(which: u32, handle: *mut core::ffi::c_void) -> i32;
     }
     let mut pids = [0u32; 2];
     let count = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), 2) };
     if count == 1 {
         unsafe { FreeConsole() };
+        // The std handles still name the closed console; starting any program (the
+        // restart after an update, Explorer, links) would fail on them.
+        for which in [-10i32, -11, -12] {
+            unsafe { SetStdHandle(which as u32, std::ptr::null_mut()) };
+        }
     }
 }
 

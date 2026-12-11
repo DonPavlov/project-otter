@@ -2,6 +2,11 @@
 
 All notable changes to Project Otter. Versions follow [semantic versioning](https://semver.org).
 
+## 0.2.7 (2026-12-11)
+
+### Fixed
+- Windows: **Restart Project Otter** after an update starts the new version again (it only renamed the old file); "Open folder" and links work again too. Updating from 0.2.6 still needs one restart by hand.
+
 ## 0.2.6 (2026-12-11)
 
 ### Changed

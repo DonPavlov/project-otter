@@ -176,11 +176,24 @@ struct LogLine {
 
 /// Starts the updated program and ends this one. The pen goes back to
 /// read-only first, so it is safe to unplug while Otter restarts.
-fn restart_into(exe: &std::path::Path) {
+fn restart_into(exe: &std::path::Path) -> Result<(), String> {
+    use std::process::Stdio;
     crate::pen::Pen::settle();
-    match std::process::Command::new(exe).spawn() {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS: no console window for the restarted GUI.
+        cmd.creation_flags(0x0000_0008);
+    }
+    match cmd.spawn() {
         Ok(_) => std::process::exit(0),
-        Err(e) => crate::diag::error(format!("could not start {}: {e}", exe.display())),
+        Err(e) => {
+            let msg = format!("Could not start the updated Otter ({}): {e}. Start it again by hand.", exe.display());
+            crate::diag::error(&msg);
+            Err(msg)
+        }
     }
 }
 
@@ -794,12 +807,12 @@ impl OtterApp {
                 WorkerMsg::AppUpdateApplied(res) => match res {
                     Ok(path) => {
                         crate::diag::info(format!("updated {}, restarting", path.display()));
-                        restart_into(&path);
-                        // Only reached when the new version could not be started.
+                        // Only returns when the new version could not be started.
+                        let err = restart_into(&path).err();
                         self.app_updated_path = Some(path.clone());
                         self.banner = Some((
-                            true,
-                            "Updated. Start Project Otter again to use the new version.".into(),
+                            err.is_none(),
+                            err.unwrap_or_else(|| "Updated. Start Project Otter again to use the new version.".into()),
                             Instant::now(),
                         ));
                     }
@@ -3795,8 +3808,11 @@ impl OtterApp {
                 }
                 if let Some(path) = self.app_updated_path.clone() {
                     ui.add_space(6.0);
-                    if ui.add(primary_button(p, "Restart Project Otter")).clicked() {
-                        restart_into(&path);
+                    if ui.add(primary_button(p, "Restart Project Otter")).clicked()
+                        && let Err(e) = restart_into(&path)
+                    {
+                        self.push_log(LogLevel::Error, e.clone());
+                        self.banner = Some((false, e, Instant::now()));
                     }
                 }
             });
