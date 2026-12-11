@@ -33,8 +33,10 @@ pub struct AppConfig {
     pub error_reports: Option<bool>,
     /// Backup folder for the pen's recordings (None = Documents/Otter Recordings).
     pub recordings_dir: Option<PathBuf>,
-    /// Ask to back up new recordings when a pen is connected.
-    pub ask_recording_backup: bool,
+    /// Copy new recordings into the backup folder whenever a pen is connected.
+    pub auto_backup_recordings: bool,
+    /// A recordings backup exists in `recordings_dir`; if its index vanishes, the folder is missing.
+    pub recordings_backup_made: bool,
 }
 
 impl Default for AppConfig {
@@ -51,7 +53,8 @@ impl Default for AppConfig {
             include_kondoo: true,
             error_reports: None,
             recordings_dir: None,
-            ask_recording_backup: true,
+            auto_backup_recordings: true,
+            recordings_backup_made: false,
         }
     }
 }
@@ -64,10 +67,7 @@ impl AppConfig {
     }
 
     pub fn path() -> PathBuf {
-        dirs::config_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("otter")
-            .join("config.json")
+        crate::paths::config_dir().join("config.json")
     }
 
     pub fn load() -> Self {
@@ -119,7 +119,7 @@ struct GithubRelease {
     assets: Vec<GithubAsset>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct GithubAsset {
     name: String,
     #[serde(default)]
@@ -135,25 +135,20 @@ fn parse_version(raw: &str) -> Result<Version> {
 }
 
 fn select_platform_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
-    let os = std::env::consts::OS;
-    let arch = std::env::consts::ARCH;
-    let preferred = [
-        format!("otter-{os}-{arch}"),
-        format!("otter-{arch}-unknown-{os}"),
-        format!("otter-{os}"),
-    ];
-    for needle in &preferred {
-        if let Some(a) = assets.iter().find(|a| {
+    select_asset(assets, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// The release binary for `os`/`arch`; an Apple silicon Mac may run the Intel one (Rosetta).
+fn select_asset<'a>(assets: &'a [GithubAsset], os: &str, arch: &str) -> Option<&'a GithubAsset> {
+    let find = |arch: &str| {
+        let names = [format!("otter-{os}-{arch}"), format!("otter-{arch}-unknown-{os}")];
+        assets.iter().find(|a| {
             let n = a.name.to_lowercase();
-            n.contains(needle)
-                && !n.ends_with(".sha256")
-                && !n.ends_with(".sig")
-                && !n.ends_with(".txt")
-        }) {
-            return Some(a);
-        }
-    }
-    None
+            let stem = n.strip_suffix(".exe").unwrap_or(&n);
+            names.iter().any(|x| x == stem)
+        })
+    };
+    find(arch).or_else(|| (os == "macos" && arch == "aarch64").then(|| find("x86_64")).flatten())
 }
 
 fn is_github_https_host(raw_url: &str, api_only: bool) -> bool {
@@ -454,6 +449,43 @@ mod tests {
         let info = parse_release_payload(&json, "0.2.0").unwrap();
         assert!(!info.is_newer);
         assert_eq!(info.sha256.as_deref(), Some("1234"));
+    }
+
+    fn assets(names: &[&str]) -> Vec<GithubAsset> {
+        names
+            .iter()
+            .map(|n| GithubAsset {
+                name: n.to_string(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn picks_the_binary_for_each_platform() {
+        let all = assets(&[
+            "otter-linux-x86_64",
+            "otter-linux-x86_64.sha256",
+            "otter-macos-x86_64",
+            "otter-macos-x86_64.sha256",
+            "otter-windows-x86_64.exe",
+            "otter-windows-x86_64.exe.sha256",
+        ]);
+        let pick = |os, arch| select_asset(&all, os, arch).map(|a| a.name.as_str());
+        assert_eq!(pick("linux", "x86_64"), Some("otter-linux-x86_64"));
+        assert_eq!(pick("windows", "x86_64"), Some("otter-windows-x86_64.exe"));
+        assert_eq!(pick("macos", "x86_64"), Some("otter-macos-x86_64"));
+        // Rosetta runs the Intel build; other systems cannot run a foreign architecture.
+        assert_eq!(pick("macos", "aarch64"), Some("otter-macos-x86_64"));
+        assert_eq!(pick("linux", "aarch64"), None);
+        assert_eq!(pick("windows", "aarch64"), None);
+    }
+
+    #[test]
+    fn prefers_a_native_apple_silicon_binary() {
+        let all = assets(&["otter-macos-x86_64", "otter-macos-aarch64"]);
+        let got = select_asset(&all, "macos", "aarch64").map(|a| a.name.as_str());
+        assert_eq!(got, Some("otter-macos-aarch64"));
     }
 
     #[test]

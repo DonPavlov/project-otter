@@ -194,9 +194,7 @@ pub fn kernel_log() -> Option<String> {
 /// Saves `report.md`, `otter.log` (and `screenshot.png`) in a new folder under the cache
 /// directory and returns that folder.
 pub fn save(markdown: &str, screenshot_png: Option<&[u8]>) -> Result<PathBuf> {
-    let dir = dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("otter")
+    let dir = crate::paths::cache_dir()
         .join("reports")
         .join(chrono::Local::now().format("%Y-%m-%d_%H%M%S").to_string());
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;

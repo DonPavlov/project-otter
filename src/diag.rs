@@ -13,11 +13,7 @@ const MAX_BYTES: u64 = 1 << 20;
 static LOG: Mutex<Option<File>> = Mutex::new(None);
 
 pub fn path() -> PathBuf {
-    dirs::cache_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("otter")
-        .join("logs")
-        .join("otter.log")
+    crate::paths::cache_dir().join("logs").join("otter.log")
 }
 
 fn open() -> Option<File> {

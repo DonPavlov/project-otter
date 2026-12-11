@@ -2,6 +2,24 @@
 
 All notable changes to Project Otter. Versions follow [semantic versioning](https://semver.org).
 
+## 0.2.6 (2026-12-11)
+
+### Changed
+- Recordings are backed up automatically when the pen is connected, without asking; nothing in the backup is ever overwritten or deleted. Turn it off under Music & Audio.
+- If the backup folder is missing (e.g. its drive is not connected), Otter says so once in the pen card instead of starting a second backup elsewhere.
+- **Restore deleted from pen** in Music & Audio puts back recordings that were deleted on the pen; Otter never asks about it on its own. `otter recordings list` shows them too.
+- Windows and macOS recognise each pen by its volume serial, so backups of several pens no longer mix.
+- `otter info` uses today's cached server versions and no longer waits on an unreachable server.
+- macOS: the pen stays read-only while idle and is writable only while Otter writes, as on Linux, so Windows no longer asks to repair it after it was used on a Mac.
+- The Windows binary is built on Linux (MinGW); macOS (Intel) binaries are added to a release on request.
+
+### Fixed
+- An interrupted download continues where it stopped after Otter is restarted, instead of starting over.
+- Updater: a Linux or Windows computer with an ARM processor no longer downloads the x86_64 binary it cannot run.
+- Otter asks Tessloff and Kondoo for their book lists at most once a day, also when a book is missing or the server fails (it then keeps the last list); **Refresh** still asks right away.
+- If no Kondoo download can be read, the last Kondoo list is kept instead of an empty one.
+- Linux: Otter no longer switches a pen to read-only while another Otter window or command is writing to it.
+
 ## 0.2.5 (2026-12-11)
 
 ### Fixed

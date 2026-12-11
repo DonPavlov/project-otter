@@ -9,16 +9,26 @@ on the pen in a moment. Pens also reuse file names after a deletion.
 ## Decision
 - **Library**: a plain folder, default `Documents/Otter Recordings`, chosen once and kept in the
   config (`recordings_dir`). Files keep their pen layout under `<pen name>/` (PenId, else the FAT
-  volume ID, else "pen"); imports go under `imported/`.
+  volume serial `XXXX-XXXX`, read the same on Linux and Windows; macOS hides the serial, so there
+  it is the volume UUID; else "pen"); imports go under `imported/`.
 - **Index**: `otter-recordings.json` in the library: pen, place on the pen, library file, size,
   pen date, SHA-256, when added. Checking a pen only lists names, sizes and dates and compares them
   with the index; file contents are read only when a file is copied. Identical content is stored
   once.
 - **Nothing is lost**: the library never deletes. A recording that comes back under a reused name
   is stored next to the old one as `NAME (2).ext`.
-- **Ask, don't act**: when a pen with recordings that are not backed up connects, Otter asks once
-  per connection (Back up / Not now / Don't ask again; `ask_recording_backup`). There is no
-  automatic copying.
+- **Automatic, without asking**: when a pen is scanned, recordings that are not backed up are
+  copied (`auto_backup_recordings`, on by default). There is nothing to decide, since the library
+  never overwrites or deletes; a changed recording is kept next to the old one. Each recording is
+  tried once per session, so a failing file does not repeat.
+- **Same folder, checked**: once a backup exists (`recordings_backup_made`), a missing index means
+  the folder is gone (drive not connected, moved). Otter then backs up nothing and shows one line
+  in the pen card (Choose folder… / Start a new backup here) instead of quietly starting a second,
+  empty backup.
+- **Restore is an option, not a question**: Otter never asks about recordings deleted on the pen.
+  The Recordings section offers "Restore deleted from pen (N)": the newest backup of every
+  recording this pen had that is gone from it. Pens named "pen" (no stable name) are not compared,
+  since that could be any pen. `otter recordings list` shows them too.
 - **Restore**: selected library files go back to their place on the pen through the verified,
   retrying pen writer (ADR 0005), with their original date. A different file already there is kept
   unless "Replace" is chosen; an identical one is skipped.

@@ -139,6 +139,15 @@ struct SegState {
     segs: Vec<(u64, u64, u64)>,
 }
 
+/// Wait before retry `attempt`; tests keep it short.
+fn backoff(attempt: u64) -> Duration {
+    if cfg!(test) {
+        Duration::from_millis(10 * attempt)
+    } else {
+        Duration::from_secs(2 * attempt)
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     pub http: reqwest::Client,
@@ -169,7 +178,7 @@ impl Client {
         let mut last = None;
         for attempt in 0..3 {
             if attempt > 0 {
-                tokio::time::sleep(Duration::from_secs(2 * attempt)).await;
+                tokio::time::sleep(backoff(attempt)).await;
             }
             match self
                 .http
@@ -473,7 +482,7 @@ impl Client {
                         reason,
                     },
                 );
-                tokio::time::sleep(Duration::from_secs(2 * attempt)).await;
+                tokio::time::sleep(backoff(attempt)).await;
                 if sink.is_job_cancelled(mid) {
                     bail!("cancelled");
                 }
@@ -557,10 +566,179 @@ impl Client {
                     if sink.is_job_cancelled(mid) {
                         bail!("cancelled");
                     }
+                    // Keep what arrived, so a later run resumes here rather than from zero.
+                    if file.sync_data().is_ok() {
+                        let st = state.lock().unwrap();
+                        let _ = std::fs::write(&state_path, serde_json::to_vec(&*st).unwrap_or_default());
+                    }
                     last_err = Some(e);
                 }
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("segment incomplete")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::progress::NullSink;
+    use crate::testserver::Server;
+
+    fn client(segments: usize) -> Client {
+        Client {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            segments,
+        }
+    }
+
+    fn data(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+    }
+
+    async fn get(c: &Client, s: &Server, dest: &Path, md5: Option<&str>) -> Result<u64> {
+        c.download(&s.url("/book.kii"), dest, 1, None, md5, &NullSink).await
+    }
+
+    fn leftovers(dest: &Path) -> (bool, bool) {
+        let p = |ext: &str| {
+            let mut o = dest.as_os_str().to_os_string();
+            o.push(ext);
+            std::path::PathBuf::from(o).exists()
+        };
+        (p(".part"), p(".segstate"))
+    }
+
+    #[tokio::test]
+    async fn downloads_and_checks_a_book() {
+        let s = Server::start();
+        let body = data(300_000, 1);
+        s.put("/book.kii", &body);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("book.kii");
+        let md5 = crate::checksum::md5_hex(&body);
+        assert_eq!(get(&client(4), &s, &dest, Some(&md5)).await.unwrap(), 300_000);
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert_eq!(leftovers(&dest), (false, false));
+    }
+
+    #[tokio::test]
+    async fn carries_on_after_dropped_connections() {
+        let s = Server::start();
+        let body = data(500_000, 2);
+        s.put("/book.kii", &body);
+        s.cut("/book.kii", 3, 100_000);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("book.kii");
+        let md5 = crate::checksum::md5_hex(&body);
+        get(&client(1), &s, &dest, Some(&md5)).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        // Each retry continues where the last one stopped instead of starting over.
+        let starts = s.gets("/book.kii");
+        assert_eq!(starts.len(), 4);
+        assert!(starts.windows(2).all(|w| w[1] > w[0]), "{starts:?}");
+        assert_eq!(s.body_bytes(), 500_000);
+    }
+
+    #[tokio::test]
+    async fn resumes_an_interrupted_download_later() {
+        let s = Server::start();
+        let body = data(400_000, 3);
+        s.put("/book.kii", &body);
+        // Every attempt is cut off early: the download gives up, keeping what it has.
+        s.cut("/book.kii", 100, 20_000);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("book.kii");
+        let md5 = crate::checksum::md5_hex(&body);
+        assert!(get(&client(1), &s, &dest, Some(&md5)).await.is_err());
+        assert!(!dest.exists());
+        assert_eq!(leftovers(&dest), (true, true));
+
+        // Next time (Otter restarted, line back): only the rest is fetched.
+        s.cut("/book.kii", 0, 0);
+        let before = s.body_bytes();
+        get(&client(1), &s, &dest, Some(&md5)).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert!(before > 0);
+        assert_eq!(s.body_bytes() - before, 400_000 - before);
+        assert_eq!(leftovers(&dest), (false, false));
+    }
+
+    #[tokio::test]
+    async fn starts_over_when_the_file_changed_on_the_server() {
+        let s = Server::start();
+        s.put("/book.kii", &data(200_000, 4));
+        s.cut("/book.kii", 100, 10_000);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("book.kii");
+        assert!(get(&client(1), &s, &dest, None).await.is_err());
+
+        // Same size, new content: the half-downloaded old file must not be mixed in.
+        let new = data(200_000, 99);
+        s.put("/book.kii", &new);
+        s.cut("/book.kii", 0, 0);
+        let md5 = crate::checksum::md5_hex(&new);
+        get(&client(1), &s, &dest, Some(&md5)).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), new);
+        assert_eq!(*s.gets("/book.kii").last().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn rejects_a_corrupt_download_and_cleans_up() {
+        let s = Server::start();
+        s.put("/book.kii", &data(100_000, 5));
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("book.kii");
+        let wrong = crate::checksum::md5_hex(b"something else");
+        let err = get(&client(1), &s, &dest, Some(&wrong)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("MD5 mismatch"), "{err:#}");
+        assert!(!dest.exists());
+        assert_eq!(leftovers(&dest), (false, false));
+    }
+
+    #[tokio::test]
+    async fn reuses_a_good_cached_copy_and_replaces_a_bad_one() {
+        let s = Server::start();
+        let body = data(120_000, 6);
+        s.put("/book.kii", &body);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("book.kii");
+        let md5 = crate::checksum::md5_hex(&body);
+        get(&client(1), &s, &dest, Some(&md5)).await.unwrap();
+        get(&client(1), &s, &dest, Some(&md5)).await.unwrap();
+        assert_eq!(s.gets("/book.kii").len(), 1, "cached copy downloaded again");
+
+        // A cached file damaged on disk is noticed and fetched again.
+        let mut bad = body.clone();
+        bad[5000] ^= 0xFF;
+        std::fs::write(&dest, &bad).unwrap();
+        get(&client(1), &s, &dest, None).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert_eq!(s.gets("/book.kii").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn parallel_segments_survive_cuts() {
+        let s = Server::start();
+        let body = data(6 << 20, 7);
+        s.put("/book.kii", &body);
+        s.cut("/book.kii", 5, 300_000);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("book.kii");
+        let md5 = crate::checksum::md5_hex(&body);
+        get(&client(4), &s, &dest, Some(&md5)).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert_eq!(s.body_bytes(), 6 << 20);
+    }
+
+    #[tokio::test]
+    async fn missing_file_is_an_error() {
+        let s = Server::start();
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("book.kii");
+        let err = get(&client(1), &s, &dest, None).await.unwrap_err();
+        assert!(format!("{err:#}").contains("not found"), "{err:#}");
+        assert!(!dest.exists());
+        assert_eq!(leftovers(&dest), (false, false));
     }
 }

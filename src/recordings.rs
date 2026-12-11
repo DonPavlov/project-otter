@@ -75,8 +75,11 @@ pub fn scan_pen(pen: &Pen) -> Vec<PenRec> {
         .collect()
 }
 
-/// A stable name for the pen: its PenId when it has one, else the volume ID
-/// in its mount point (e.g. "D6CD-9DA1"), else "pen".
+/// Name used when a pen has no PenId and its volume serial cannot be read.
+pub const UNKNOWN_PEN: &str = "pen";
+
+/// A stable name for the pen: its PenId when it has one, else its FAT volume serial
+/// ("D6CD-9DA1"; a volume UUID on macOS), else "pen".
 pub fn pen_name(pen: &Pen) -> String {
     if let Some(id) = pen
         .settings()
@@ -86,15 +89,115 @@ pub fn pen_name(pen: &Pen) -> String {
     {
         return sanitize(&id);
     }
+    if let Some(id) = volume_id(&pen.root) {
+        return sanitize(&id);
+    }
     let last = pen
         .root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let looks_like_volume_id = last.len() == 9
-        && last.as_bytes()[4] == b'-'
-        && last.chars().filter(|c| *c != '-').all(|c| c.is_ascii_hexdigit());
-    if looks_like_volume_id { last } else { "pen".into() }
+    if looks_like_volume_id(&last) { last } else { UNKNOWN_PEN.into() }
+}
+
+fn looks_like_volume_id(s: &str) -> bool {
+    s.len() == 9
+        && s.as_bytes()[4] == b'-'
+        && s.chars().filter(|c| *c != '-').all(|c| c.is_ascii_hexdigit())
+}
+
+/// The FAT volume serial of the file system mounted at `root`.
+#[cfg(target_os = "linux")]
+fn volume_id(root: &Path) -> Option<String> {
+    let mounts = fs::read_to_string("/proc/self/mounts").ok()?;
+    let dev = mounts.lines().find_map(|l| {
+        let mut it = l.split(' ');
+        let dev = it.next()?;
+        let mp = crate::pen::unescape_mount(it.next()?);
+        (Path::new(&mp) == root).then(|| fs::canonicalize(dev).ok()).flatten()
+    })?;
+    fs::read_dir("/dev/disk/by-uuid").ok()?.flatten().find_map(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        (looks_like_volume_id(&name) && fs::canonicalize(e.path()).ok()? == dev).then_some(name)
+    })
+}
+
+#[cfg(windows)]
+fn volume_id(root: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetVolumeInformationW(
+            root: *const u16,
+            name: *mut u16,
+            name_len: u32,
+            serial: *mut u32,
+            max_component: *mut u32,
+            flags: *mut u32,
+            fs_name: *mut u16,
+            fs_name_len: u32,
+        ) -> i32;
+    }
+    let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
+    if wide.last() != Some(&(b'\\' as u16)) {
+        wide.push(b'\\' as u16);
+    }
+    wide.push(0);
+    let mut serial = 0u32;
+    // SAFETY: `wide` is NUL-terminated; unused out-buffers are null with length 0.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            &mut serial,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (ok != 0 && serial != 0).then(|| format!("{:04X}-{:04X}", serial >> 16, serial & 0xFFFF))
+}
+
+/// macOS hides the FAT serial from normal users; its volume UUID is stable per volume.
+#[cfg(target_os = "macos")]
+fn volume_id(root: &Path) -> Option<String> {
+    let out = std::process::Command::new("diskutil").arg("info").arg(root).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| {
+        let v = l.trim().strip_prefix("Volume UUID:")?.trim();
+        (!v.is_empty()).then(|| v.to_string())
+    })
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+fn volume_id(_root: &Path) -> Option<String> {
+    None
+}
+
+/// Recordings this pen had that are gone from it now, newest version per place. Empty for a
+/// pen without a stable name, which could be any pen.
+pub fn gone<'a>(entries: &'a [Entry], pen: &str, recs: &[PenRec]) -> Vec<&'a Entry> {
+    if pen == UNKNOWN_PEN {
+        return vec![];
+    }
+    let mut newest: std::collections::BTreeMap<String, &Entry> = Default::default();
+    for e in entries.iter().filter(|e| e.pen == pen) {
+        let key = e.rel.to_lowercase();
+        if recs.iter().any(|r| r.rel.to_lowercase() == key) {
+            continue;
+        }
+        let slot = newest.entry(key).or_insert(e);
+        if (e.mtime, &e.added) > (slot.mtime, &slot.added) {
+            *slot = e;
+        }
+    }
+    newest.into_values().collect()
+}
+
+/// A backup was made here before (its index exists).
+pub fn library_exists(dir: &Path) -> bool {
+    dir.join(INDEX_FILE).is_file()
 }
 
 fn sanitize(s: &str) -> String {
@@ -411,5 +514,47 @@ mod tests {
 
         let _ = fs::remove_dir_all(&pen_dir);
         let _ = fs::remove_dir_all(&lib_dir);
+    }
+
+    #[test]
+    fn finds_recordings_deleted_on_the_pen() {
+        let pen_dir = tempfile::tempdir().unwrap();
+        let lib_dir = tempfile::tempdir().unwrap();
+        let mut lib = Library::open(lib_dir.path()).unwrap();
+        let a = rec(pen_dir.path(), "record/REC0001.WAV", b"one", 100);
+        let b = rec(pen_dir.path(), "diyrecord/DIY0001.WAV", b"two", 100);
+        lib.backup("P1", &[a.clone(), b.clone()], &NullSink).unwrap();
+        assert!(library_exists(lib_dir.path()));
+
+        // Everything still on the pen (FAT may report another case).
+        let mut upper = b.clone();
+        upper.rel = "diyrecord/diy0001.wav".into();
+        assert!(gone(lib.entries(), "P1", &[a.clone(), upper]).is_empty());
+
+        // One deleted on the pen.
+        let left = [a.clone()];
+        let g = gone(lib.entries(), "P1", &left);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].rel, "diyrecord/DIY0001.WAV");
+
+        // Another pen, or a pen without a stable name, is never compared.
+        assert!(gone(lib.entries(), "P2", &left).is_empty());
+        assert!(gone(lib.entries(), UNKNOWN_PEN, &left).is_empty());
+    }
+
+    #[test]
+    fn offers_the_newest_version_of_a_deleted_recording() {
+        let pen_dir = tempfile::tempdir().unwrap();
+        let lib_dir = tempfile::tempdir().unwrap();
+        let mut lib = Library::open(lib_dir.path()).unwrap();
+        let old = rec(pen_dir.path(), "record/REC0001.WAV", b"old", 100);
+        lib.backup("P1", &[old], &NullSink).unwrap();
+        let new = rec(pen_dir.path(), "record/REC0001.WAV", b"new take", 200);
+        lib.backup("P1", &[new], &NullSink).unwrap();
+
+        let g = gone(lib.entries(), "P1", &[]);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].mtime, 200);
+        assert_eq!(fs::read(lib.path_of(g[0])).unwrap(), b"new take");
     }
 }

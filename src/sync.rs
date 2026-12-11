@@ -68,9 +68,7 @@ impl FullPlan {
 }
 
 pub fn cache_dir() -> PathBuf {
-    let d = dirs::cache_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("otter");
+    let d = crate::paths::cache_dir();
     let _ = std::fs::create_dir_all(&d);
     d
 }
@@ -219,10 +217,6 @@ pub async fn plan(pen: &Pen, api: &Client, o: &PlanOpts) -> Result<Plan> {
         })
     }))
     .await;
-    // A cached version that has vanished from the server means the listing is out of date.
-    if heads.iter().any(|(_, _, r)| matches!(r, Ok(None))) {
-        crate::netcache::invalidate("catalog");
-    }
     for (_, url, r) in &heads {
         if let Ok(Some(n)) = r {
             sizes.insert(url.clone(), *n);
@@ -337,24 +331,6 @@ pub fn newer_than(last_modified: &str, t: Option<std::time::SystemTime>) -> bool
     lm.with_timezone(&chrono::Utc) > t
 }
 
-/// The pen asks (TBD.TXT) for a book neither cached listing has yet, so the listings are old.
-async fn pen_wants_unlisted(pen: &Pen, api: &Client, no_kondoo: bool) -> bool {
-    let tbd = pen.tbd();
-    if tbd.is_empty() {
-        return false;
-    }
-    let tess = crate::index::tessloff(api, false).await.ok();
-    let kon = if no_kondoo {
-        None
-    } else {
-        kondoo::catalog(api, false).await.ok()
-    };
-    tbd.iter().any(|m| {
-        !tess.as_ref().is_some_and(|(v, _)| v.contains_key(m))
-            && !kon.as_ref().is_some_and(|k| k.iter().any(|i| &i.mid == m))
-    })
-}
-
 pub async fn full_plan(
     pen: &Pen,
     api: &Client,
@@ -371,7 +347,6 @@ pub async fn full_plan(
             Some("bookii-medienservice.de / kondoo-verlag.de".into()),
         )
     });
-    let refresh = refresh || pen_wants_unlisted(pen, api, no_kondoo).await;
     let popts = PlanOpts {
         software: !no_software,
         force: BTreeSet::new(),
@@ -692,6 +667,19 @@ pub async fn run(
     keep_cache: bool,
     sink: Arc<dyn ProgressSink>,
 ) -> Result<usize> {
+    run_with_cache(pen, api, jobs, parallel, keep_cache, sink, cache_dir()).await
+}
+
+/// `run`, downloading into `cache`.
+async fn run_with_cache(
+    pen: &Pen,
+    api: &Client,
+    jobs: Vec<Job>,
+    parallel: usize,
+    keep_cache: bool,
+    sink: Arc<dyn ProgressSink>,
+    cache: PathBuf,
+) -> Result<usize> {
     if jobs.is_empty() {
         return Ok(0);
     }
@@ -712,7 +700,6 @@ pub async fn run(
         }
     }
     std::fs::create_dir_all(pen.book_dir())?;
-    let cache = cache_dir();
     let sem = Arc::new(tokio::sync::Semaphore::new(parallel.max(1)));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Job, Vec<(PathBuf, PathBuf)>)>();
 
@@ -939,6 +926,216 @@ pub fn print_plan(p: &Plan) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::progress::{NullSink, ProgressEvent};
+    use crate::testserver::Server;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Cancels everything after `after` progress events, or one MID from the start.
+    struct Cancel {
+        events: AtomicUsize,
+        after: usize,
+        mid: Option<&'static str>,
+    }
+
+    impl ProgressSink for Cancel {
+        fn emit(&self, _event: ProgressEvent) {
+            self.events.fetch_add(1, Ordering::Relaxed);
+        }
+        fn is_cancelled(&self) -> bool {
+            self.events.load(Ordering::Relaxed) >= self.after
+        }
+        fn is_mid_cancelled(&self, mid: &str) -> bool {
+            self.mid == Some(mid)
+        }
+    }
+
+    fn bytes(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed)).collect()
+    }
+
+    fn client() -> Client {
+        Client {
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            segments: 2,
+        }
+    }
+
+    fn fake_pen(tbd: &str) -> (tempfile::TempDir, Pen) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("configure")).unwrap();
+        std::fs::create_dir_all(dir.path().join("book")).unwrap();
+        std::fs::write(dir.path().join("configure/settings.ini"), "firmwareVersion=1\r\n").unwrap();
+        std::fs::write(dir.path().join("configure/TBD.TXT"), tbd).unwrap();
+        let pen = Pen::open(dir.path().to_path_buf()).unwrap();
+        (dir, pen)
+    }
+
+    /// The pen's book folder, without the books' own files.
+    fn stray_files(pen: &Pen) -> Vec<String> {
+        std::fs::read_dir(pen.book_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".part"))
+            .collect()
+    }
+
+    /// A Tessloff-style job for book 09540: .kii and cover from `s`, then its .txt.
+    fn book_job(s: &Server, pen: &Pen, kii: &[u8], png: &[u8], replaces: bool) -> Job {
+        s.put("/09540.kii", kii);
+        s.put("/09540.png", png);
+        let book = pen.book_dir();
+        Job {
+            label: "09540 Drachen".into(),
+            reason: "requested by pen".into(),
+            files: vec![
+                FileJob {
+                    url: s.url("/09540.kii"),
+                    dest: book.join("09540_de.kii"),
+                    cache_name: "09540_v3.kii".into(),
+                    expected_md5: Some(crate::checksum::md5_hex(kii)),
+                },
+                FileJob {
+                    url: s.url("/09540.png"),
+                    dest: book.join("09540_de.png"),
+                    cache_name: "09540_v3.png".into(),
+                    expected_md5: None,
+                },
+            ],
+            txt: Some((book.join("09540_de.txt"), "Name: Drachen\r\nBook Version: 3\r\n".into())),
+            tbd_mid: Some("09540".into()),
+            size: (kii.len() + png.len()) as u64,
+            replaces: replaces.then(|| book.join("09540_de.kii")),
+            delete_ext: None,
+        }
+    }
+
+    async fn run_jobs(pen: &Pen, jobs: Vec<Job>, sink: Arc<dyn ProgressSink>, cache: &Path) -> usize {
+        run_with_cache(pen, &client(), jobs, 2, false, sink, cache.to_path_buf())
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn copy_to_pen_replaces_a_leftover_part_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("cache.kii");
+        let dest = dir.path().join("09540_de.kii");
+        let body = bytes(3 << 20, 1);
+        std::fs::write(&src, &body).unwrap();
+        // A copy that was cut off earlier (pen unplugged, Otter closed).
+        std::fs::write(part_path_for(&dest), b"half a book").unwrap();
+        copy_to_pen(&src, &dest, 1, None, &NullSink).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert!(!part_path_for(&dest).exists());
+    }
+
+    #[test]
+    fn cancelled_copy_keeps_the_old_book() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("cache.kii");
+        let dest = dir.path().join("09540_de.kii");
+        std::fs::write(&src, bytes(4 << 20, 2)).unwrap();
+        std::fs::write(&dest, b"old version").unwrap();
+        let sink = Cancel { events: AtomicUsize::new(0), after: 6, mid: None };
+        assert!(copy_to_pen(&src, &dest, 1, None, &sink).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old version");
+        assert!(!part_path_for(&dest).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_copy_keeps_the_old_book() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let book = dir.path().join("book");
+        std::fs::create_dir_all(&book).unwrap();
+        let src = dir.path().join("cache.kii");
+        let dest = book.join("09540_de.kii");
+        std::fs::write(&src, bytes(100_000, 3)).unwrap();
+        std::fs::write(&dest, b"old version").unwrap();
+        std::fs::set_permissions(&book, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let res = copy_to_pen(&src, &dest, 1, None, &NullSink);
+        std::fs::set_permissions(&book, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(res.is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old version");
+    }
+
+    #[tokio::test]
+    async fn gets_a_requested_book_over_a_flaky_line() {
+        let s = Server::start();
+        let (_d, pen) = fake_pen("MID=9540\r\nMID=123\r\n");
+        let cache = tempfile::tempdir().unwrap();
+        let kii = bytes(2 << 20, 4);
+        let png = bytes(20_000, 5);
+        let job = book_job(&s, &pen, &kii, &png, false);
+        s.cut("/09540.kii", 2, 300_000);
+        s.cut("/09540.png", 1, 1_000);
+
+        assert_eq!(run_jobs(&pen, vec![job], Arc::new(NullSink), cache.path()).await, 1);
+        let book = pen.book_dir();
+        assert_eq!(std::fs::read(book.join("09540_de.kii")).unwrap(), kii);
+        assert_eq!(std::fs::read(book.join("09540_de.png")).unwrap(), png);
+        assert!(std::fs::read_to_string(book.join("09540_de.txt")).unwrap().contains("Drachen"));
+        assert_eq!(pen.tbd(), ["00123"]);
+        assert!(stray_files(&pen).is_empty());
+        assert_eq!(pen.books().unwrap().len(), 1);
+        // Without keep_cache the downloads are gone afterwards.
+        assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_leaves_the_pen_as_it_was() {
+        let s = Server::start();
+        let (_d, pen) = fake_pen("MID=9540\r\n");
+        let cache = tempfile::tempdir().unwrap();
+        let mut job = book_job(&s, &pen, &bytes(500_000, 6), &bytes(1_000, 7), false);
+        // The cover is missing on the server: nothing of the book may land on the pen.
+        job.files[1].url = s.url("/missing.png");
+
+        assert_eq!(run_jobs(&pen, vec![job], Arc::new(NullSink), cache.path()).await, 0);
+        assert_eq!(std::fs::read_dir(pen.book_dir()).unwrap().count(), 0);
+        assert_eq!(pen.tbd(), ["09540"]);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_book_leaves_the_pen_as_it_was() {
+        let s = Server::start();
+        let (_d, pen) = fake_pen("MID=9540\r\n");
+        let cache = tempfile::tempdir().unwrap();
+        let job = book_job(&s, &pen, &bytes(500_000, 8), &bytes(1_000, 9), false);
+        let sink = Arc::new(Cancel { events: AtomicUsize::new(0), after: usize::MAX, mid: Some("09540") });
+
+        assert_eq!(run_jobs(&pen, vec![job], sink, cache.path()).await, 0);
+        assert_eq!(std::fs::read_dir(pen.book_dir()).unwrap().count(), 0);
+        assert_eq!(pen.tbd(), ["09540"]);
+    }
+
+    #[tokio::test]
+    async fn updates_a_book_only_once_the_new_one_is_complete() {
+        let s = Server::start();
+        let (_d, pen) = fake_pen("");
+        let cache = tempfile::tempdir().unwrap();
+        let book = pen.book_dir();
+        std::fs::write(book.join("09540_de.kii"), b"version 2").unwrap();
+        std::fs::write(book.join("09540_de.png"), b"old cover").unwrap();
+        std::fs::write(book.join("09540_de.txt"), "Name: Drachen\r\nBook Version: 2\r\n").unwrap();
+
+        // The update breaks off for good: version 2 stays playable.
+        let new = bytes(1 << 20, 10);
+        let job = book_job(&s, &pen, &new, &bytes(5_000, 11), true);
+        s.cut("/09540.kii", 100, 10_000);
+        assert_eq!(run_jobs(&pen, vec![job.clone()], Arc::new(NullSink), cache.path()).await, 0);
+        assert_eq!(std::fs::read(book.join("09540_de.kii")).unwrap(), b"version 2");
+        assert!(std::fs::read_to_string(book.join("09540_de.txt")).unwrap().contains("Version: 2"));
+        assert!(stray_files(&pen).is_empty());
+
+        // Next try succeeds and picks up the partial download.
+        s.cut("/09540.kii", 0, 0);
+        assert_eq!(run_jobs(&pen, vec![job], Arc::new(NullSink), cache.path()).await, 1);
+        assert_eq!(std::fs::read(book.join("09540_de.kii")).unwrap(), new);
+        assert!(std::fs::read_to_string(book.join("09540_de.txt")).unwrap().contains("Version: 3"));
+        assert_eq!(pen.books().unwrap().len(), 1);
+    }
 
     #[test]
     fn update_rule_respects_size_and_source() {

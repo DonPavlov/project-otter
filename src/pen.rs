@@ -51,15 +51,21 @@ impl Book {
     }
 }
 
-/// Mounts plugged-in but unmounted SONiX pen partitions through udisks, the way a
-/// desktop automounter would (KDE, for one, does not automount by default).
-/// Each attached device is tried once, so a refused or failed mount is not
-/// retried on every poll.
-#[cfg(target_os = "linux")]
+/// Keeps pens read-only while idle and writable only while Otter writes, so a pen pulled out
+/// is never left marked dirty (Windows would ask to repair it). Linux: udisks, and pens that
+/// are plugged in but not mounted get mounted. macOS: diskutil, for pens Finder mounted.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod automount {
     use std::collections::HashSet;
     use std::fs;
+    use std::path::PathBuf;
     use std::sync::Mutex;
+
+    pub struct Mount {
+        pub node: String,
+        pub mp: PathBuf,
+        pub ro: bool,
+    }
 
     /// Attached devices already tried (node#diskseq), and the last mount failure.
     static TRIED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
@@ -74,18 +80,75 @@ mod automount {
     /// Marker for a pen partition Otter mounted itself, per plug-in (diskseq),
     /// shared by every Otter process (GUI and CLI). Only these are switched
     /// between read-only and writable; a pen mounted by the user is left alone.
+    #[cfg(target_os = "linux")]
     fn owned_marker(node: &str) -> Option<std::path::PathBuf> {
         let dev = node.trim_start_matches("/dev/");
         let seq = fs::read_to_string(format!("/sys/class/block/{dev}/../diskseq")).ok()?;
-        let dir = dirs::runtime_dir().unwrap_or_else(std::env::temp_dir).join("otter");
+        let dir = otter_run_dir();
         fs::create_dir_all(&dir).ok()?;
         Some(dir.join(format!("owned-{dev}-{}", seq.trim())))
     }
 
+    #[cfg(target_os = "linux")]
     fn mark_owned(node: &str) {
         if let Some(m) = owned_marker(node) {
             let _ = fs::write(m, b"");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn owned(node: &str) -> bool {
+        owned_marker(node).is_some_and(|m| m.exists())
+    }
+
+    /// macOS: every mounted pen is Otter's to switch (Finder mounts them writable).
+    #[cfg(target_os = "macos")]
+    fn owned(node: &str) -> bool {
+        mounts().iter().any(|m| m.node == node && is_pen(&m.mp))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mark_owned(_node: &str) {}
+
+    #[cfg(target_os = "macos")]
+    fn is_pen(mp: &std::path::Path) -> bool {
+        super::find_ci(&super::find_ci(mp, "configure"), "settings.ini").is_file()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn mounts() -> Vec<Mount> {
+        let text = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+        text.lines()
+            .filter_map(|l| {
+                let mut it = l.split(' ');
+                let node = it.next()?.to_string();
+                let mp = PathBuf::from(super::unescape_mount(it.next()?));
+                let _fs = it.next()?;
+                let ro = it.next()?.split(',').any(|o| o == "ro");
+                Some(Mount { node, mp, ro })
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn mounts() -> Vec<Mount> {
+        std::process::Command::new("/sbin/mount")
+            .output()
+            .map(|o| parse_mac_mounts(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default()
+    }
+
+    /// `mount` on macOS: "/dev/disk4s1 on /Volumes/PEN NAME (msdos, local, read-only, ...)".
+    #[cfg(any(target_os = "macos", test))]
+    pub fn parse_mac_mounts(text: &str) -> Vec<Mount> {
+        text.lines()
+            .filter_map(|l| {
+                let (node, rest) = l.split_once(" on ")?;
+                let (mp, opts) = rest.rsplit_once(" (")?;
+                let ro = opts.trim_end_matches(')').split(", ").any(|o| o == "read-only");
+                Some(Mount { node: node.to_string(), mp: PathBuf::from(mp), ro })
+            })
+            .collect()
     }
 
     struct Writers {
@@ -94,29 +157,15 @@ mod automount {
     }
     static WRITERS: Mutex<Writers> = Mutex::new(Writers { active: 0, last_release: None });
 
-    /// Mount options and device of the mount holding `path`.
-    fn mount_of(path: &std::path::Path) -> Option<(String, String, bool)> {
-        let mounts = fs::read_to_string("/proc/self/mounts").ok()?;
-        mounts
-            .lines()
-            .filter_map(|l| {
-                let mut it = l.split(' ');
-                let node = it.next()?.to_string();
-                let mp = super::unescape_mount(it.next()?);
-                let _fs = it.next()?;
-                let ro = it.next()?.split(',').any(|o| o == "ro");
-                Some((node, mp, ro))
-            })
-            .filter(|(node, mp, _)| node.starts_with("/dev/") && path.starts_with(mp))
-            .max_by_key(|(_, mp, _)| mp.len())
+    /// The device mount holding `path`.
+    pub fn mount_of(path: &std::path::Path) -> Option<Mount> {
+        mounts()
+            .into_iter()
+            .filter(|m| m.node.starts_with("/dev/") && path.starts_with(&m.mp))
+            .max_by_key(|m| m.mp.as_os_str().len())
     }
 
-    fn owned(node: &str) -> bool {
-        owned_marker(node).is_some_and(|m| m.exists())
-    }
-
-    /// Unmounts and mounts again, writable or read-only. Retries while busy
-    /// (a cover or folder still being read).
+    #[cfg(target_os = "linux")]
     fn udisks(args: &[&str]) -> Result<(), String> {
         let o = std::process::Command::new("udisksctl")
             .args(args)
@@ -129,11 +178,71 @@ mod automount {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn unmount_once(node: &str) -> Result<(), String> {
+        udisks(&["unmount", "--no-user-interaction", "-b", node])
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mount(node: &str, read_only: bool) -> Result<(), String> {
+        let mut args = vec!["mount", "--no-user-interaction"];
+        if read_only {
+            args.extend(["-o", "ro"]);
+        }
+        args.extend(["-b", node]);
+        udisks(&args)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn diskutil(args: &[&str]) -> Result<(), String> {
+        let o = std::process::Command::new("/usr/sbin/diskutil")
+            .args(args)
+            .output()
+            .map_err(|e| format!("could not run diskutil ({e})"))?;
+        if o.status.success() {
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&o.stderr);
+            let out = String::from_utf8_lossy(&o.stdout);
+            Err(if err.trim().is_empty() { out } else { err }.trim().to_string())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn unmount_once(node: &str) -> Result<(), String> {
+        diskutil(&["unmount", node])
+    }
+
+    #[cfg(target_os = "macos")]
+    fn mount(node: &str, read_only: bool) -> Result<(), String> {
+        if read_only {
+            diskutil(&["mount", "readOnly", node])
+        } else {
+            diskutil(&["mount", node])
+        }
+    }
+
+    /// Checks an unmounted pen volume ("/dev/disk4s1") and repairs it when damaged.
+    #[cfg(target_os = "macos")]
+    pub fn check_and_repair(node: &str) -> Result<Option<String>, String> {
+        if diskutil(&["verifyVolume", node]).is_ok() {
+            return Ok(None);
+        }
+        crate::diag::warn(format!("filesystem on {node} is damaged; repairing"));
+        diskutil(&["repairVolume", node])
+            .map_err(|e| format!("the filesystem on {node} could not be repaired: {e}"))?;
+        crate::diag::info(format!("filesystem on {node} repaired"));
+        Ok(Some(
+            "The pen's filesystem was damaged (an earlier write was cut off) and has been repaired."
+                .to_string(),
+        ))
+    }
+
     /// Unmounts, retrying while busy (a cover or folder still being read).
     fn unmount(node: &str) -> Result<(), String> {
         let mut last = String::new();
         for _ in 0..5 {
-            match udisks(&["unmount", "--no-user-interaction", "-b", node]) {
+            match unmount_once(node) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     last = e;
@@ -144,10 +253,14 @@ mod automount {
         Err(format!("could not unmount {node}: {last}"))
     }
 
-    /// Takes over a pen the desktop mounted writable: Linux keeps such a volume marked
-    /// dirty until it is unmounted, so Windows asks for a repair after it. Unmount (clears
-    /// the flag), check, and mount it read-only like Otter's own mounts.
+    /// Takes over a pen the desktop mounted writable: such a volume stays marked dirty
+    /// until it is unmounted, so Windows asks for a repair after it. Unmount (clears the
+    /// flag), check, and mount it read-only like Otter's own mounts.
     fn adopt(node: &str, dev: &str) {
+        let _lock = mount_lock();
+        if writing() {
+            return;
+        }
         crate::diag::info(format!("{node} was mounted writable by the desktop; switching it to read-only"));
         if let Err(e) = unmount(node) {
             crate::diag::warn(e);
@@ -158,21 +271,15 @@ mod automount {
             Ok(None) => {}
             Err(e) => crate::diag::warn(format!("filesystem check of {node} failed: {e}")),
         }
-        match udisks(&["mount", "--no-user-interaction", "-o", "ro", "-b", node]) {
+        match mount(node, true) {
             Ok(()) => mark_owned(node),
             Err(e) => crate::diag::warn(format!("could not mount {node} read-only: {e}")),
         }
     }
 
     fn remount(node: &str, read_only: bool) -> Result<(), String> {
-        let run = udisks;
         unmount(node)?;
-        let mut args = vec!["mount", "--no-user-interaction"];
-        if read_only {
-            args.extend(["-o", "ro"]);
-        }
-        args.extend(["-b", node]);
-        run(&args)?;
+        mount(node, read_only)?;
         crate::diag::info(format!(
             "{node} mounted {}",
             if read_only { "read-only (safe to unplug)" } else { "writable" }
@@ -180,12 +287,69 @@ mod automount {
         Ok(())
     }
 
+    fn otter_run_dir() -> std::path::PathBuf {
+        dirs::runtime_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("otter")
+    }
+
+    /// Held by every Otter process while it decides on or changes a pen's mount, so a
+    /// writer cannot slip in between an idle check and the switch to read-only.
+    fn mount_lock() -> Option<fs::File> {
+        fs::create_dir_all(otter_run_dir()).ok()?;
+        let f = fs::File::create(otter_run_dir().join("mount.lock")).ok()?;
+        f.lock().ok()?;
+        Some(f)
+    }
+
+    /// Tells other Otter processes that this one is writing to a pen.
+    fn writer_marker() -> std::path::PathBuf {
+        otter_run_dir().join(format!("writing-{}", std::process::id()))
+    }
+
+    /// Another live Otter process is writing to a pen.
+    fn other_writing() -> bool {
+        let me = std::process::id().to_string();
+        fs::read_dir(otter_run_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                let name = e.file_name();
+                let Some(pid) = name.to_str().and_then(|n| n.strip_prefix("writing-")) else {
+                    return false;
+                };
+                if pid == me {
+                    return false;
+                }
+                // Signal 0 only asks whether the process exists.
+                let alive = pid.parse().is_ok_and(|p| {
+                    !matches!(
+                        nix::sys::signal::kill(nix::unistd::Pid::from_raw(p), None),
+                        Err(nix::errno::Errno::ESRCH)
+                    )
+                });
+                if !alive {
+                    let _ = fs::remove_file(e.path());
+                }
+                alive
+            })
+    }
+
     /// Makes the pen holding `path` writable for as long as the guard lives.
     pub fn begin_write(path: &std::path::Path) -> Result<(), String> {
-        WRITERS.lock().unwrap().active += 1;
-        if let Some((node, _, true)) = mount_of(path)
-            && owned(&node)
-            && let Err(e) = remount(&node, false)
+        let _lock = mount_lock();
+        {
+            let mut w = WRITERS.lock().unwrap();
+            w.active += 1;
+            if w.active == 1 {
+                let _ = fs::write(writer_marker(), b"");
+            }
+        }
+        if let Some(m) = mount_of(path)
+            && m.ro
+            && owned(&m.node)
+            && let Err(e) = remount(&m.node, false)
         {
             end_write();
             return Err(e);
@@ -197,15 +361,20 @@ mod automount {
         let mut w = WRITERS.lock().unwrap();
         w.active = w.active.saturating_sub(1);
         w.last_release = Some(std::time::Instant::now());
+        if w.active == 0 {
+            let _ = fs::remove_file(writer_marker());
+        }
     }
 
+    /// This or another Otter process is writing to a pen.
     pub fn writing() -> bool {
-        WRITERS.lock().unwrap().active > 0
+        WRITERS.lock().unwrap().active > 0 || other_writing()
     }
 
     /// Switches idle pens Otter mounted back to read-only, a few seconds after
     /// the last write (`now` skips the wait, for the CLI at exit).
     pub fn settle_idle(now: bool) {
+        let _lock = mount_lock();
         {
             let w = WRITERS.lock().unwrap();
             if w.active > 0 {
@@ -215,16 +384,14 @@ mod automount {
                 return;
             }
         }
-        let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
-        for line in mounts.lines() {
-            let mut it = line.split(' ');
-            let (Some(node), Some(_), Some(_), Some(opts)) = (it.next(), it.next(), it.next(), it.next()) else {
-                continue;
-            };
-            if owned(node) && !opts.split(',').any(|o| o == "ro") {
+        if other_writing() {
+            return;
+        }
+        for m in mounts() {
+            if !m.ro && m.node.starts_with("/dev/") && owned(&m.node) {
                 // Data is on the pen already (every file is synced); this clears the dirty flag.
-                if let Err(e) = remount(node, true) {
-                    crate::diag::warn(format!("could not switch {node} back to read-only: {e}"));
+                if let Err(e) = remount(&m.node, true) {
+                    crate::diag::warn(format!("could not switch {} back to read-only: {e}", m.node));
                 }
             }
         }
@@ -235,6 +402,7 @@ mod automount {
         *PROBLEM.lock().unwrap() = None;
     }
 
+    #[cfg(target_os = "linux")]
     pub fn problem() -> Option<String> {
         PROBLEM.lock().unwrap().clone()
     }
@@ -242,6 +410,7 @@ mod automount {
     /// Calls udisks' Filesystem.Check / Filesystem.Repair on an unmounted
     /// partition ("sde1"); both answer whether the filesystem is consistent
     /// (after the repair, for Repair). Runs fsck.vfat as udisks; no root needed.
+    #[cfg(target_os = "linux")]
     pub fn udisks_fs(dev: &str, method: &str) -> Result<bool, String> {
         let obj = format!("/org/freedesktop/UDisks2/block_devices/{dev}");
         let out = std::process::Command::new("busctl")
@@ -266,6 +435,7 @@ mod automount {
 
     /// Check, and repair when damaged, an unmounted pen partition. Returns a
     /// note for the user when something was repaired.
+    #[cfg(target_os = "linux")]
     pub fn check_and_repair(dev: &str) -> Result<Option<String>, String> {
         match udisks_fs(dev, "Check")? {
             true => Ok(None),
@@ -287,6 +457,7 @@ mod automount {
 
     /// Repairs the pen mounted at (or containing) `path`: unmount, check and
     /// repair, mount again. Returns the mount point after remounting.
+    #[cfg(target_os = "linux")]
     pub fn repair_mounted(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
         let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
         let (node, mp) = mounts
@@ -345,8 +516,9 @@ mod automount {
     /// way a desktop automounter would (KDE, for one, does not automount by
     /// default). Each attach is tried once, so a refused mount is not retried on
     /// every poll; `forget` clears that for an explicit retry.
+    #[cfg(target_os = "linux")]
     pub fn run() {
-        let mounts = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+        let mounts = mounts();
         let Ok(blocks) = fs::read_dir("/sys/block") else {
             return;
         };
@@ -380,9 +552,8 @@ mod automount {
             }
             for dev in devs {
                 let node = format!("/dev/{dev}");
-                if let Some(line) = mounts.lines().find(|l| l.split(' ').next() == Some(node.as_str())) {
-                    let rw = line.split(' ').nth(3).is_some_and(|o| !o.split(',').any(|x| x == "ro"));
-                    if rw
+                if let Some(m) = mounts.iter().find(|m| m.node == node) {
+                    if !m.ro
                         && !owned(&node)
                         && !writing()
                         && TRIED
@@ -440,6 +611,51 @@ mod automount {
         }
         settle_idle(false);
     }
+
+    /// Switches pens Finder mounted writable to read-only (after a check), once per
+    /// plug-in, and idle pens back to read-only after a write.
+    #[cfg(target_os = "macos")]
+    pub fn run() {
+        let pens: Vec<Mount> = {
+            // Not in the middle of another process's remount, where the pen is briefly gone.
+            let _lock = mount_lock();
+            mounts().into_iter().filter(|m| m.node.starts_with("/dev/") && is_pen(&m.mp)).collect()
+        };
+        {
+            // A pen that was unplugged is checked again when it comes back.
+            let mut tried = TRIED.lock().unwrap();
+            let tried = tried.get_or_insert_with(HashSet::new);
+            tried.retain(|k| pens.iter().any(|m| *k == format!("adopt:{}", m.node)));
+        }
+        for m in &pens {
+            if !m.ro
+                && !writing()
+                && TRIED
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(HashSet::new)
+                    .insert(format!("adopt:{}", m.node))
+            {
+                adopt(&m.node, &m.node);
+            }
+        }
+        settle_idle(false);
+    }
+
+    /// Repairs the pen mounted at (or containing) `path`: unmount, check and repair,
+    /// mount again read-only. Returns the mount point after remounting.
+    #[cfg(target_os = "macos")]
+    pub fn repair_mounted(path: &std::path::Path) -> Result<PathBuf, String> {
+        let m = mount_of(path).ok_or_else(|| format!("{} is not on a mounted device", path.display()))?;
+        let _lock = mount_lock();
+        crate::diag::warn(format!("repairing the filesystem of {} (mounted at {})", m.node, m.mp.display()));
+        unmount(&m.node).map_err(|e| format!("could not unmount the pen for the repair: {e}"))?;
+        let repaired = check_and_repair(&m.node);
+        let mounted = mount(&m.node, true);
+        repaired?;
+        mounted.map_err(|e| format!("repaired, but could not mount the pen again: {e}"))?;
+        Ok(mounts().into_iter().find(|x| x.node == m.node).map(|x| x.mp).unwrap_or(m.mp))
+    }
 }
 
 /// Held while writing to a pen; see `Pen::write_guard`.
@@ -447,7 +663,7 @@ pub struct WriteGuard(());
 
 impl Drop for WriteGuard {
     fn drop(&mut self) {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         automount::end_write();
     }
 }
@@ -508,6 +724,7 @@ impl Pen {
         }
         #[cfg(target_os = "macos")]
         {
+            automount::run();
             if let Ok(rd) = fs::read_dir("/Volumes") {
                 for e in rd.flatten() {
                     let root = e.path();
@@ -536,68 +753,59 @@ impl Pen {
     /// Forgets which plugged-in pens automount already tried, so the next
     /// detection tries them again (an explicit "search again").
     pub fn retry_mount() {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         automount::forget();
     }
 
-    /// Makes the pen writable until the returned guard is dropped (Linux, pens
-    /// Otter mounted). Idle pens stay read-only, so unplugging is always safe.
+    /// Makes the pen writable until the returned guard is dropped (Linux and macOS).
+    /// Idle pens stay read-only, so unplugging is always safe.
     pub fn write_guard(path: &Path) -> std::result::Result<WriteGuard, String> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         automount::begin_write(path)?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = path;
         Ok(WriteGuard(()))
     }
 
     /// Whether Otter is writing to a pen right now.
     pub fn writing() -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         return automount::writing();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         false
     }
 
     /// Whether the pen at `root` is mounted read-only right now (None: unknown).
     pub fn mounted_read_only(root: &Path) -> Option<bool> {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        return automount::mounts().into_iter().find(|m| m.mp == root).map(|m| m.ro);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = root;
             None
         }
-        #[cfg(target_os = "linux")]
-        let mounts = fs::read_to_string("/proc/self/mounts").ok()?;
-        #[cfg(target_os = "linux")]
-        mounts.lines().find_map(|l| {
-            let mut it = l.split(' ');
-            let _node = it.next()?;
-            let mp = unescape_mount(it.next()?);
-            let _fs = it.next()?;
-            let opts = it.next()?;
-            (Path::new(&mp) == root).then(|| opts.split(',').any(|o| o == "ro"))
-        })
     }
 
     /// Switches idle pens back to read-only now (CLI, before exiting).
     pub fn settle() {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         automount::settle_idle(true);
     }
 
     /// A note when Otter repaired a damaged pen filesystem while mounting it.
     pub fn take_repair_note() -> Option<String> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         return automount::take_repair_note();
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         None
     }
 
     /// Repairs the filesystem of the pen holding `path` (unmount, fsck through
-    /// udisks, mount again). Linux only for now.
+    /// udisks or diskutil, mount again). Linux and macOS.
     pub fn repair_at(path: &Path) -> std::result::Result<PathBuf, String> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         return automount::repair_mounted(path);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         Err(format!(
             "automatic repair is not available on this system; check the pen's drive with your system's disk tool ({})",
             path.display()
@@ -1053,7 +1261,7 @@ pub fn parse_txt(raw: &[u8]) -> BTreeMap<String, String> {
 }
 
 #[cfg(target_os = "linux")]
-fn unescape_mount(s: &str) -> String {
+pub(crate) fn unescape_mount(s: &str) -> String {
     let mut out = Vec::new();
     let b = s.as_bytes();
     let mut i = 0;
@@ -1125,5 +1333,120 @@ mod tests {
         assert_eq!(books[0].mid, "09540");
         assert_eq!(books[0].area, "en");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn fake_pen(upper: bool) -> (tempfile::TempDir, Pen) {
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, book) = if upper { ("CONFIGURE", "BOOK") } else { ("configure", "book") };
+        fs::create_dir_all(dir.path().join(cfg)).unwrap();
+        fs::create_dir_all(dir.path().join(book)).unwrap();
+        let ini = if upper { "SETTINGS.INI" } else { "settings.ini" };
+        fs::write(dir.path().join(cfg).join(ini), "firmwareVersion=12\r\n").unwrap();
+        let pen = Pen::open(dir.path().to_path_buf()).unwrap();
+        (dir, pen)
+    }
+
+    #[test]
+    fn finds_folders_in_any_case() {
+        // Linux and macOS may mount the pen case-sensitively; Windows never does.
+        let (dir, pen) = fake_pen(true);
+        assert_eq!(pen.settings().unwrap().int("firmwareVersion"), Some(12));
+        assert_eq!(pen.book_dir(), dir.path().join("BOOK"));
+        assert_eq!(pen.music_dir(), dir.path().join("mp3"));
+    }
+
+    #[test]
+    fn reports_disk_space() {
+        let (_dir, pen) = fake_pen(false);
+        let (total, free) = pen.space().expect("disk space on this system");
+        assert!(total > 0 && free <= total);
+    }
+
+    #[test]
+    fn rejects_a_folder_without_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Pen::open(dir.path().to_path_buf()).is_err());
+    }
+
+    #[test]
+    fn imports_a_zip_without_mac_junk() {
+        use std::io::Write;
+        let (dir, pen) = fake_pen(false);
+        let zip_path = dir.path().join("book.zip");
+        let mut z = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+        let opts = zip::write::SimpleFileOptions::default();
+        for (name, body) in [
+            ("Book/09540_de.kii", &b"kii"[..]),
+            ("Book/09540_de.png", b"png"),
+            ("Book/09540_de.txt", b"Name: X\r\n"),
+            ("__MACOSX/Book/._09540_de.kii", b"junk"),
+            ("Book/.DS_Store", b"junk"),
+            ("Book/readme.pdf", b"junk"),
+        ] {
+            z.start_file(name, opts).unwrap();
+            z.write_all(body).unwrap();
+        }
+        z.finish().unwrap();
+
+        let mut got = pen.import_local_book(&zip_path).unwrap();
+        got.sort();
+        assert_eq!(got, ["09540_de.kii", "09540_de.png", "09540_de.txt"]);
+        let mut files: Vec<_> = fs::read_dir(pen.book_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        assert_eq!(files, got);
+    }
+
+    #[test]
+    fn music_add_and_delete_stay_inside_mp3() {
+        let (dir, pen) = fake_pen(false);
+        let song = dir.path().join("song.MP3");
+        fs::write(&song, b"id3").unwrap();
+        let added = pen.add_music(&song).unwrap();
+        assert_eq!(fs::read(&added).unwrap(), b"id3");
+        assert_eq!(pen.music(), vec![added.clone()]);
+
+        let doc = dir.path().join("notes.txt");
+        fs::write(&doc, b"x").unwrap();
+        assert!(pen.add_music(&doc).is_err());
+        assert!(pen.delete_music(&doc).is_err());
+        assert!(doc.exists());
+
+        pen.delete_music(&added).unwrap();
+        assert!(pen.music().is_empty());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn reads_macos_mount_list() {
+        let text = "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n\
+                    devfs on /dev (devfs, local, nobrowse)\n\
+                    /dev/disk4s1 on /Volumes/BOOKII PEN (msdos, local, nodev, nosuid, noowners)\n\
+                    /dev/disk5s1 on /Volumes/PEN (x) (msdos, local, nodev, nosuid, read-only, noowners)\n";
+        let m = automount::parse_mac_mounts(text);
+        assert_eq!(m.len(), 4);
+        assert_eq!(m[2].node, "/dev/disk4s1");
+        assert_eq!(m[2].mp, Path::new("/Volumes/BOOKII PEN"));
+        assert!(!m[2].ro);
+        assert_eq!(m[3].mp, Path::new("/Volumes/PEN (x)"));
+        assert!(m[3].ro);
+        assert!(m[0].ro);
+    }
+
+    #[test]
+    fn removing_a_book_updates_tbd() {
+        let (_dir, pen) = fake_pen(false);
+        fs::write(pen.config_dir().join("TBD.TXT"), "MID=9540\r\nMID=123\r\n").unwrap();
+        for f in ["09540_de.kii", "09540_de.png", "._09540_de.kii"] {
+            fs::write(pen.book_dir().join(f), b"x").unwrap();
+        }
+        let books = pen.books().unwrap();
+        assert_eq!(books.len(), 1);
+        pen.delete_book(&books[0]).unwrap();
+        assert!(pen.books().unwrap().is_empty());
+        assert_eq!(fs::read_dir(pen.book_dir()).unwrap().count(), 0);
+        assert_eq!(pen.tbd(), ["00123"]);
     }
 }

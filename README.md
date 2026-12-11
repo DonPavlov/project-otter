@@ -32,6 +32,16 @@ One-time setup: install MinGW-w64 (`sudo pacman -S mingw-w64-gcc` on Arch/CachyO
 ```
 The release workflow builds native Windows, macOS and Linux binaries on CI.
 
+### Tests
+```bash
+cargo test                                   # unit tests + CLI tests against fake pens
+CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine \
+  cargo test --target x86_64-pc-windows-gnu  # the Windows build, under Wine
+```
+The tests run offline and never touch your own settings, cache or logs: the CLI tests point
+`OTTER_HOME` (which moves Otter's config and cache folders) at a temporary folder. CI runs them on
+Linux for every push; Windows runs under Wine on Linux; **Run workflow** on the CI action adds macOS (Intel).
+
 ## Install
 
 ### Linux
@@ -73,7 +83,7 @@ otter self-update
 Pass `--pen /path/to/mount` to override auto-detection, or `-c N` to adjust parallel connections per file (default `4`).
 
 ## Recordings backup
-Recordings made with the pen exist only on the pen. Under **Music & Audio**, Otter backs them up to a folder on the computer (default `Documents/Otter Recordings`, changeable) and puts them back on the pen. Select single recordings or all of them. When a pen with new recordings is plugged in, Otter asks whether to back them up. The backup never deletes anything, keeps both versions when the pen reuses a name, and only compares names, sizes and dates to see what is new.
+Recordings made with the pen exist only on the pen. Under **Music & Audio**, Otter backs them up to a folder on the computer (default `Documents/Otter Recordings`, changeable) and puts them back on the pen. Select single recordings or all of them. New recordings are backed up automatically whenever the pen is plugged in, always into the same folder; if that folder is missing (say, its drive is not connected), Otter says so instead of starting a second backup. Recordings deleted on the pen can be put back with **Restore deleted from pen**; Otter never asks about them on its own. The backup never deletes anything, keeps both versions when the pen reuses a name, and only compares names, sizes and dates to see what is new.
 
 ## Problems and error reports
 Otter keeps a small debug log of what happened (pen connects and mounts, transfers and their progress, retries, errors) at `~/.cache/otter/logs/otter.log`. It rotates at 1 MB, so it stays under about 2 MB.

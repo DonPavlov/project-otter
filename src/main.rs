@@ -8,11 +8,14 @@ mod gui;
 mod index;
 mod kondoo;
 mod netcache;
+mod paths;
 mod pen;
 mod progress;
 mod recordings;
 mod report;
 mod sync;
+#[cfg(test)]
+mod testserver;
 mod updater;
 
 use anyhow::{Result, bail};
@@ -319,10 +322,13 @@ async fn run_cli(pen_arg: Option<PathBuf>, connections: usize, cmd: Cmd) -> Resu
             if !tbd.is_empty() {
                 println!("Requested: {} (run `otter sync`)", tbd.join(", "));
             }
-            match (
-                api.software_version("firmware").await,
-                api.software_version("imageiso").await,
-            ) {
+            let version = |kind: &'static str| {
+                let api = &api;
+                async move {
+                    netcache::daily(&format!("software_{kind}"), false, || api.software_version(kind)).await
+                }
+            };
+            match tokio::join!(version("firmware"), version("imageiso")) {
                 (Ok(f), Ok(i)) => println!(
                     "Server:    firmware {f} (pen {}), image {i} (pen {})",
                     s.int("firmwareVersion").unwrap_or(0),
@@ -568,6 +574,13 @@ async fn run_cli(pen_arg: Option<PathBuf>, connections: usize, cmd: Cmd) -> Resu
                             for r in &recs {
                                 let mark = if lib.has(&name, r) { "backed up" } else { "NEW" };
                                 println!("  {:<40} {:>10}  {mark}", r.rel, pen::human(r.size));
+                            }
+                            let gone = recordings::gone(lib.entries(), &name, &recs);
+                            if !gone.is_empty() {
+                                println!("No longer on the pen ({}), restore with `otter recordings restore`:", gone.len());
+                                for e in gone {
+                                    println!("  {:<40} {:>10}  {}", e.rel, pen::human(e.size), e.file);
+                                }
                             }
                             println!("Backup {}: {} recording(s)", dir.display(), lib.entries().len());
                             for e in lib.entries() {

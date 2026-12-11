@@ -142,10 +142,10 @@ struct RecUi {
     sel_pen: BTreeSet<String>,
     sel_lib: BTreeSet<String>,
     replace: bool,
-    /// Pen root and count of recordings not backed up yet, while the question is open.
-    prompt: Option<(PathBuf, usize)>,
-    /// The pen already asked about in this connection.
-    asked_for: Option<PathBuf>,
+    /// An automatic backup is running.
+    auto_running: bool,
+    /// Recordings (pen, place, size, date) an automatic backup already tried this session.
+    auto_tried: BTreeSet<(String, String, u64, i64)>,
 }
 
 impl RecUi {
@@ -450,6 +450,10 @@ impl OtterApp {
             ble_events: VecDeque::new(),
         };
         app.rec.reload(&app.cfg);
+        if !app.cfg.recordings_backup_made && !app.rec.entries.is_empty() {
+            app.cfg.recordings_backup_made = true;
+            let _ = app.cfg.save();
+        }
         app
     }
 
@@ -631,19 +635,9 @@ impl OtterApp {
                     Ok(Some(snap)) => {
                         let new_root = self.pen.as_ref().map(|p| &p.root) != Some(&snap.root);
                         let root = snap.root.clone();
-                        if self.cfg.ask_recording_backup && self.rec.asked_for.as_ref() != Some(&root) {
-                            let new = snap
-                                .recordings
-                                .iter()
-                                .filter(|r| !self.rec.backed_up(&snap.pen_name, r))
-                                .count();
-                            if new > 0 {
-                                self.rec.asked_for = Some(root.clone());
-                                self.rec.prompt = Some((root.clone(), new));
-                            }
-                        }
                         self.pen = Some(snap);
                         self.pen_error = None;
+                        self.auto_backup_recordings();
                         if new_root {
                             self.push_log(
                                 LogLevel::Info,
@@ -666,8 +660,6 @@ impl OtterApp {
                         self.pen = None;
                         self.plan = None;
                         self.auto_synced_root = None;
-                        self.rec.asked_for = None;
-                        self.rec.prompt = None;
                     }
                     Err(e) => {
                         if self.pen_error.as_ref() != Some(&e) {
@@ -679,7 +671,15 @@ impl OtterApp {
                 }
                 }
                 WorkerMsg::ServerVersions(v) => self.server_versions = v,
-                WorkerMsg::RecordingsChanged => self.rec.reload(&self.cfg),
+                WorkerMsg::RecordingsChanged => {
+                    self.rec.reload(&self.cfg);
+                    self.rec.auto_running = false;
+                    if !self.cfg.recordings_backup_made && !self.rec.entries.is_empty() {
+                        self.cfg.recordings_backup_made = true;
+                        let _ = self.cfg.save();
+                    }
+                    self.auto_backup_recordings();
+                }
                 WorkerMsg::CatalogLoaded(res) => {
                     self.catalog_loading = false;
                     match res {
@@ -1134,7 +1134,6 @@ impl eframe::App for OtterApp {
             });
 
         self.render_report_window(ctx, &p);
-        self.render_recordings_prompt(ctx, &p);
 
         // Drag-and-drop hover overlay.
         if !ctx.input(|i| i.raw.hovered_files.is_empty()) {
@@ -1941,6 +1940,7 @@ impl OtterApp {
                                 if iso_new { p.warn_soft } else { p.surface_alt },
                             );
                         });
+                        self.render_backup_folder_notice(ui, p);
                         ui.add_space(8.0);
                         let summary_lines = self.plan_summary_lines();
                         if pending_n > 0 {
@@ -3369,49 +3369,75 @@ impl OtterApp {
         });
     }
 
-    /// "N new recordings, back them up?" after a pen with unsaved recordings connects.
-    fn render_recordings_prompt(&mut self, ctx: &egui::Context, p: &Palette) {
-        let Some((root, n)) = self.rec.prompt.clone() else { return };
-        egui::Window::new("Back up recordings?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_width(440.0)
-            .show(ctx, |ui| {
-                ui.label(format!(
-                    "The pen has {n} recording(s) that are not backed up yet. Copy them to {} now?",
+    /// A backup was made before, but its folder is gone (drive not connected, moved).
+    fn recordings_dir_missing(&self) -> bool {
+        self.cfg.recordings_backup_made
+            && !crate::recordings::library_exists(&self.cfg.recordings_dir())
+    }
+
+    /// Backs up new recordings without asking: the backup never overwrites or deletes,
+    /// so there is nothing to decide. Each recording is tried once per session.
+    fn auto_backup_recordings(&mut self) {
+        if !self.cfg.auto_backup_recordings || self.rec.auto_running || self.recordings_dir_missing() {
+            return;
+        }
+        let Some(pen) = &self.pen else { return };
+        let mut rels = vec![];
+        for r in &pen.recordings {
+            let key = (pen.pen_name.clone(), r.rel.clone(), r.size, r.mtime);
+            if !self.rec.backed_up(&pen.pen_name, r) && self.rec.auto_tried.insert(key) {
+                rels.push(r.rel.clone());
+            }
+        }
+        if !rels.is_empty() {
+            self.rec.auto_running = true;
+            self.backup_recordings(rels);
+        }
+    }
+
+    fn choose_recordings_dir(&mut self) {
+        if let Some(d) = rfd::FileDialog::new()
+            .set_directory(self.cfg.recordings_dir())
+            .pick_folder()
+        {
+            self.cfg.recordings_backup_made = crate::recordings::library_exists(&d);
+            self.cfg.recordings_dir = Some(d);
+            let _ = self.cfg.save();
+            self.rec.reload(&self.cfg);
+            self.rec.auto_tried.clear();
+            self.auto_backup_recordings();
+        }
+    }
+
+    /// One quiet line in the pen card when the backup folder is missing, so backups do not
+    /// stop unnoticed. Never a popup.
+    fn render_backup_folder_notice(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let small = |t: String, c| egui::RichText::new(t).size(11.5).color(c);
+        if self.recordings_dir_missing() {
+            ui.add_space(6.0);
+            ui.label(small(
+                format!(
+                    "Recordings backup folder not found: {}. Is its drive connected?",
                     self.cfg.recordings_dir().display()
-                ));
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new("Recordings only exist on the pen and are easily deleted there. The backup never deletes anything.")
-                        .size(11.5)
-                        .color(p.muted),
-                );
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.add(primary_button(p, "Back up")).clicked() {
-                        self.rec.prompt = None;
-                        if let Some(pen) = self.pen.as_ref().filter(|s| s.root == root) {
-                            let rels = pen
-                                .recordings
-                                .iter()
-                                .filter(|r| !self.rec.backed_up(&pen.pen_name, r))
-                                .map(|r| r.rel.clone())
-                                .collect();
-                            self.backup_recordings(rels);
-                        }
-                    }
-                    if ui.button("Not now").clicked() {
-                        self.rec.prompt = None;
-                    }
-                    if ui.button("Don't ask again").on_hover_text("Change this under Music & Audio").clicked() {
-                        self.rec.prompt = None;
-                        self.cfg.ask_recording_backup = false;
-                        let _ = self.cfg.save();
-                    }
-                });
+                ),
+                p.warn,
+            ));
+            ui.horizontal(|ui| {
+                if ui.small_button("Choose folder…").clicked() {
+                    self.choose_recordings_dir();
+                }
+                if ui
+                    .small_button("Start a new backup here")
+                    .on_hover_text("Use this folder again; the old backup stays wherever it is")
+                    .clicked()
+                {
+                    self.cfg.recordings_backup_made = false;
+                    let _ = self.cfg.save();
+                    self.rec.auto_tried.clear();
+                    self.auto_backup_recordings();
+                }
             });
+        }
     }
 
     fn render_recordings(&mut self, ui: &mut egui::Ui, p: &Palette, pen: &PenSnapshot) {
@@ -3499,12 +3525,8 @@ impl OtterApp {
                         .strong(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Change folder…").clicked()
-                        && let Some(d) = rfd::FileDialog::new().set_directory(&dir).pick_folder()
-                    {
-                        self.cfg.recordings_dir = Some(d);
-                        let _ = self.cfg.save();
-                        self.rec.reload(&self.cfg);
+                    if ui.small_button("Change folder…").clicked() {
+                        self.choose_recordings_dir();
                     }
                     if ui.small_button("Open folder").clicked() {
                         let _ = std::fs::create_dir_all(&dir);
@@ -3526,10 +3548,15 @@ impl OtterApp {
             if let Some(e) = &self.rec.error {
                 ui.label(egui::RichText::new(e).size(11.5).color(p.danger));
             }
-            let mut ask = self.cfg.ask_recording_backup;
-            if ui.checkbox(&mut ask, "Ask to back up new recordings when the pen is connected").changed() {
-                self.cfg.ask_recording_backup = ask;
+            let mut auto = self.cfg.auto_backup_recordings;
+            if ui
+                .checkbox(&mut auto, "Back up new recordings automatically when the pen is connected")
+                .on_hover_text("Nothing in the backup is ever overwritten or deleted")
+                .changed()
+            {
+                self.cfg.auto_backup_recordings = auto;
                 let _ = self.cfg.save();
+                self.auto_backup_recordings();
             }
             ui.add_space(6.0);
             if self.rec.entries.is_empty() {
@@ -3540,6 +3567,23 @@ impl OtterApp {
             ui.horizontal(|ui| {
                 if ui.small_button("Select all").clicked() {
                     self.rec.sel_lib = self.rec.entries.iter().map(|e| e.file.clone()).collect();
+                }
+                let gone: Vec<String> = crate::recordings::gone(&self.rec.entries, &pen.pen_name, &pen.recordings)
+                    .into_iter()
+                    .map(|e| e.file.clone())
+                    .collect();
+                if !gone.is_empty()
+                    && ui
+                        .add_enabled(!busy, egui::Button::new(format!("Restore deleted from pen ({})", gone.len())).small())
+                        .on_hover_text("Put back the newest backup of every recording that is no longer on this pen")
+                        .clicked()
+                {
+                    let _ = self.worker.cmd_tx.send(Command::RestoreRecordings {
+                        pen: pen.root.clone(),
+                        dir: dir.clone(),
+                        files: gone,
+                        replace: false,
+                    });
                 }
                 if ui.small_button("Select missing on pen").clicked() {
                     self.rec.sel_lib = self

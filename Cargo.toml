@@ -1,6 +1,6 @@
 [package]
 name = "otter"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 license = "MIT"
 description = "Cross-platform Rust GUI and CLI manager for SONiX-based optical reading pens"
@@ -55,6 +55,9 @@ strip = true
 
 [build-dependencies]
 winresource = "0.1.34"
+
+[dev-dependencies]
+tempfile = "3.27"
 
 # Release build that keeps line tables for Sentry: CI uploads its debug info
 # (ELF / PDB / dSYM), then strips the binary it ships.

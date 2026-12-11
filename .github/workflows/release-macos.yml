@@ -1,0 +1,66 @@
+name: Release macOS
+
+# Only by hand (Actions → Release macOS → Run workflow, pick the release tag): macOS runners
+# cost ten times the minutes. Tests, builds and adds the Intel macOS binary to that tag's
+# release (Apple silicon Macs run it through Rosetta).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.asset }})
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.os }}
+    env:
+      HAS_SENTRY_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN != '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            asset: otter-macos-x86_64
+    steps:
+      - name: Checkout (SHA-256 repo)
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "$GITHUB_SHA"
+          git checkout -q --detach FETCH_HEAD
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+      - name: Pen stays read-only while idle (FAT disk image)
+        run: ./tools/test-macos-pen.sh
+
+      - name: Build release binary
+        env:
+          # Debug info goes into otter.dSYM for Sentry.
+          CARGO_PROFILE_RELEASE_DEBUGINFO_SPLIT_DEBUGINFO: packed
+        run: cargo build --profile release-debuginfo --locked
+
+      - name: Upload debug symbols to Sentry
+        if: env.HAS_SENTRY_TOKEN == 'true'
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: tinco
+          SENTRY_PROJECT: project-otter
+        run: npx --yes @sentry/cli debug-files upload --include-sources target/release-debuginfo/otter.dSYM
+
+      - name: Add to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist
+          cp target/release-debuginfo/otter "dist/${{ matrix.asset }}"
+          strip "dist/${{ matrix.asset }}"
+          (cd dist && shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256")
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber --repo "$GITHUB_REPOSITORY"

@@ -15,9 +15,10 @@ looking like scraping.
 `software_{imageiso,firmware}.json`. `.kii` sizes are kept in `kii_sizes.json` by URL without
 expiry, since the URL contains the version. If a refresh fails, the stale copy is used.
 
-Fresh data is fetched when: the cache is older than a day, the user presses Refresh in the
-catalog or passes `--refresh` (`catalog`, `check`, `sync`), a cached Tessloff version returns 404
-(catalog dropped), or a Kondoo zip no longer matches its cached CRCs (kondoo list dropped).
+Fresh data is fetched only when the cache is older than a day, or when the user presses
+Refresh in the catalog or passes `--refresh` (`catalog`, `check`, `sync`). A failed or
+unreadable answer keeps the old copy, and the server is not asked again for a day after that
+attempt (`{name}.tried`).
 File downloads are unaffected.
 
 ## Consequences

@@ -244,21 +244,33 @@ pub async fn inspect(api: &Client, url: &str, mid: &str, title: &str) -> Result<
 
 /// Kondoo's zips with their member sizes and CRCs, read from the site at most once a day.
 pub async fn catalog(api: &Client, refresh: bool) -> Result<Vec<Item>> {
-    crate::netcache::daily("kondoo", refresh, || fetch_catalog(api)).await
+    crate::netcache::daily("kondoo", refresh, || async {
+        let (items, failed) = fetch_catalog(api).await?;
+        if failed > 0 && items.is_empty() {
+            bail!("no Kondoo zip could be read");
+        }
+        Ok(items)
+    })
+    .await
 }
 
-async fn fetch_catalog(api: &Client) -> Result<Vec<Item>> {
+/// Items that could be read, and how many zips failed.
+async fn fetch_catalog(api: &Client) -> Result<(Vec<Item>, usize)> {
     let links = scrape(api).await?;
     let res =
         futures_util::future::join_all(links.iter().map(|(u, m, t)| inspect(api, u, m, t))).await;
     let mut out = vec![];
+    let mut failed = 0;
     for (r, (u, _, _)) in res.into_iter().zip(&links) {
         match r {
             Ok(i) => out.push(i),
-            Err(e) => eprintln!("  warning: {u}: {e:#}"),
+            Err(e) => {
+                failed += 1;
+                eprintln!("  warning: {u}: {e:#}");
+            }
         }
     }
-    Ok(out)
+    Ok((out, failed))
 }
 
 pub fn crc_of(
@@ -345,7 +357,18 @@ pub async fn install(
     keep_cache: bool,
     sink: Arc<dyn ProgressSink>,
 ) -> Result<()> {
-    let cache = crate::sync::cache_dir();
+    install_in(pen, api, item, keep_cache, sink, crate::sync::cache_dir()).await
+}
+
+/// `install`, downloading and unpacking in `cache`.
+async fn install_in(
+    pen: &Pen,
+    api: &Client,
+    item: &Item,
+    keep_cache: bool,
+    sink: Arc<dyn ProgressSink>,
+    cache: std::path::PathBuf,
+) -> Result<()> {
     let lm_hash = crc32fast::hash(item.last_modified.as_bytes());
     let zip_path = cache.join(format!("kondoo_{}_{lm_hash:08x}.zip", item.mid));
     let dl_id = sink.start(
@@ -432,7 +455,6 @@ pub async fn install(
                 if let Some(exp) = expected_entries.iter().find(|e| e.name == base)
                     && (actual_crc != exp.crc || written != exp.size)
                 {
-                    crate::netcache::invalidate("kondoo");
                     bail!(
                         "CRC/size mismatch for {base}: got crc={actual_crc:08x} len={written}, expected {:08x}/{}",
                         exp.crc,
@@ -497,6 +519,73 @@ pub async fn install(
 
 #[cfg(test)]
 mod tests {
+
+    fn book_zip(files: &[(&str, &[u8])]) -> (Vec<u8>, Vec<Entry>) {
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default();
+        let mut entries = vec![];
+        for (name, body) in files {
+            z.start_file(format!("Book/{name}"), opts).unwrap();
+            z.write_all(body).unwrap();
+            entries.push(Entry { name: name.to_string(), crc: crc32fast::hash(body), size: body.len() as u64 });
+        }
+        (z.finish().unwrap().into_inner(), entries)
+    }
+
+    fn setup(zip: &[u8], entries: Vec<Entry>) -> (crate::testserver::Server, tempfile::TempDir, Pen, Item) {
+        let s = crate::testserver::Server::start();
+        s.put("/book.zip", zip);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("configure")).unwrap();
+        std::fs::write(dir.path().join("configure/settings.ini"), "firmwareVersion=1\r\n").unwrap();
+        std::fs::write(dir.path().join("configure/TBD.TXT"), "MID=7001\r\n").unwrap();
+        let pen = Pen::open(dir.path().to_path_buf()).unwrap();
+        let item = Item {
+            mid: "07001".into(),
+            title: "Adventskalender".into(),
+            url: s.url("/book.zip"),
+            zip_len: zip.len() as u64,
+            last_modified: "Mon, 01 Dec 2026 10:00:00 GMT".into(),
+            entries,
+        };
+        (s, dir, pen, item)
+    }
+
+    fn client() -> Client {
+        Client { http: reqwest::Client::builder().no_proxy().build().unwrap(), segments: 1 }
+    }
+
+    #[tokio::test]
+    async fn installs_a_kondoo_book_over_a_flaky_line() {
+        let kii: Vec<u8> = (0..800_000u32).map(|i| (i % 251) as u8).collect();
+        let (zip, entries) = book_zip(&[("07001_de.kii", &kii), ("07001_de.png", b"png"), ("07001_de.txt", b"Name: A\r\n")]);
+        let (s, _dir, pen, item) = setup(&zip, entries);
+        s.cut("/book.zip", 2, 100_000);
+        let cache = tempfile::tempdir().unwrap();
+        install_in(&pen, &client(), &item, false, Arc::new(crate::progress::NullSink), cache.path().into())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(pen.book_dir().join("07001_de.kii")).unwrap(), kii);
+        assert_eq!(pen.books().unwrap().len(), 1);
+        assert!(pen.tbd().is_empty());
+        assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_zip_that_does_not_match_kondoos_list_is_not_installed() {
+        let (zip, mut entries) = book_zip(&[("07001_de.kii", b"kii data"), ("07001_de.txt", b"Name: A\r\n")]);
+        entries[0].crc ^= 1;
+        let (_s, _dir, pen, item) = setup(&zip, entries);
+        let cache = tempfile::tempdir().unwrap();
+        let err = install_in(&pen, &client(), &item, true, Arc::new(crate::progress::NullSink), cache.path().into())
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("CRC/size mismatch"), "{err:#}");
+        assert_eq!(std::fs::read_dir(pen.book_dir()).map(|d| d.count()).unwrap_or(0), 0);
+        assert_eq!(pen.tbd(), ["07001"]);
+        // The bad zip is dropped, so the next try downloads it again.
+        assert_eq!(std::fs::read_dir(cache.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn clean_title_strips_button_and_badge_in_any_order() {
