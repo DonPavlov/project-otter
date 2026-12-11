@@ -31,6 +31,10 @@ pub struct AppConfig {
     pub include_kondoo: bool,
     /// Send error reports automatically: None = not asked yet.
     pub error_reports: Option<bool>,
+    /// Backup folder for the pen's recordings (None = Documents/Otter Recordings).
+    pub recordings_dir: Option<PathBuf>,
+    /// Ask to back up new recordings when a pen is connected.
+    pub ask_recording_backup: bool,
 }
 
 impl Default for AppConfig {
@@ -46,11 +50,19 @@ impl Default for AppConfig {
             include_software_updates: true,
             include_kondoo: true,
             error_reports: None,
+            recordings_dir: None,
+            ask_recording_backup: true,
         }
     }
 }
 
 impl AppConfig {
+    pub fn recordings_dir(&self) -> PathBuf {
+        self.recordings_dir
+            .clone()
+            .unwrap_or_else(crate::recordings::default_dir)
+    }
+
     pub fn path() -> PathBuf {
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))

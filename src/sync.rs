@@ -508,7 +508,7 @@ pub fn copy_to_pen(
     }
 }
 
-/// Copies `src` to `dest` via `<dest>.part`, pacing flushes every 4 MB, cleaning `.part` on any error,
+/// Copies `src` to `dest` via `<dest>.part`, pacing flushes every 1 MiB, cleaning `.part` on any error,
 /// and verifying SHA-256 on the written pen bytes before committing the rename.
 fn copy_to_pen_once(
     src: &Path,
@@ -541,7 +541,9 @@ fn copy_to_pen_once(
             src_hasher.update(&buf[..n]);
             w.write_all(&buf[..n])?;
             since_sync += n as u64;
-            if since_sync >= (4 << 20) {
+            // Confirm every 1 MiB on the pen, so progress shows what really reached
+            // its flash (writes land in RAM first) and a hanging pen shows at once.
+            if since_sync >= (1 << 20) {
                 w.sync_data()?;
                 since_sync = 0;
             }

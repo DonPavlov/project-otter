@@ -8,7 +8,7 @@ Status: accepted
 - Kondoo `.zip` archives are extracted and CRC32-verified locally on SSD first, then streamed
   sequentially onto the pen so USB flash write latency never stalls decompression.
 - One writer copies finished files to the pen sequentially: write `<name>.part` in 512 KiB chunks
-  with `sync_data()` paced every 4 MiB, `sync_all()`, drop OS page cache (`posix_fadvise(DONTNEED)`
+  with `sync_data()` paced every 1 MiB, `sync_all()`, drop OS page cache (`posix_fadvise(DONTNEED)`
   on Linux), re-hash the `.part` file on the pen against the expected SHA-256, then `rename` and
   `sync_all()` the parent directory.
 - When the pen stops responding mid-write (USB reset, EIO/ETIMEDOUT/ENODEV and the Windows

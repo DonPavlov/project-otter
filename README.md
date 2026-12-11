@@ -63,11 +63,17 @@ otter add 09990
 otter remove 09990
 otter clean
 otter verify
+otter recordings list       # recordings on the pen and in the backup
+otter recordings backup     # copy recordings that are not backed up yet
+otter recordings restore    # put recordings missing on the pen back (--replace to overwrite)
 otter listen
 otter self-update
 ```
 
 Pass `--pen /path/to/mount` to override auto-detection, or `-c N` to adjust parallel connections per file (default `4`).
+
+## Recordings backup
+Recordings made with the pen exist only on the pen. Under **Music & Audio**, Otter backs them up to a folder on the computer (default `Documents/Otter Recordings`, changeable) and puts them back on the pen. Select single recordings or all of them. When a pen with new recordings is plugged in, Otter asks whether to back them up. The backup never deletes anything, keeps both versions when the pen reuses a name, and only compares names, sizes and dates to see what is new.
 
 ## Problems and error reports
 Otter keeps a small debug log of what happened (pen connects and mounts, transfers and their progress, retries, errors) at `~/.cache/otter/logs/otter.log`. It rotates at 1 MB, so it stays under about 2 MB.

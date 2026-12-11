@@ -19,7 +19,9 @@ pub struct PenSnapshot {
     pub tbd: Vec<String>,
     pub junk: Vec<PathBuf>,
     pub music: Vec<(PathBuf, u64)>,
-    pub recordings: Vec<(String, PathBuf, u64)>,
+    pub recordings: Vec<crate::recordings::PenRec>,
+    /// Name the recordings backup files this pen under.
+    pub pen_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +100,23 @@ pub enum Command {
         info: UpdateInfo,
     },
     UpdateConnections(usize),
+    BackupRecordings {
+        pen: PathBuf,
+        dir: PathBuf,
+        /// Pen-relative paths ("record/REC0001.WAV").
+        rels: Vec<String>,
+    },
+    RestoreRecordings {
+        pen: PathBuf,
+        dir: PathBuf,
+        /// Library-relative file names.
+        files: Vec<String>,
+        replace: bool,
+    },
+    ImportRecordings {
+        dir: PathBuf,
+        files: Vec<PathBuf>,
+    },
     #[cfg(feature = "ble")]
     StartBle {
         name_filter: Option<String>,
@@ -127,6 +146,8 @@ pub enum WorkerMsg {
     AppUpdateChecked(Result<UpdateInfo, String>),
     AppUpdateApplied(Result<PathBuf, String>),
     Progress(ProgressEvent),
+    /// The recordings backup changed on disk; reload its index.
+    RecordingsChanged,
     #[cfg(feature = "ble")]
     Ble(crate::ble::BleEvent),
 }
@@ -878,6 +899,56 @@ impl Worker {
                                 }
                             });
                         }
+                        Command::BackupRecordings { pen, dir, rels } => {
+                            let tx = msg_tx.clone();
+                            let w = wake.clone();
+                            let sink = make_sink(tx.clone(), Arc::new(AtomicBool::new(false)), mids_bg.clone(), w.clone());
+                            tokio::task::spawn_blocking(move || {
+                                let res = (|| -> anyhow::Result<String> {
+                                    let pen = Pen::open(pen)?;
+                                    let name = crate::recordings::pen_name(&pen);
+                                    let pick: Vec<_> = crate::recordings::scan_pen(&pen)
+                                        .into_iter()
+                                        .filter(|r| rels.contains(&r.rel))
+                                        .collect();
+                                    let mut lib = crate::recordings::Library::open(&dir)?;
+                                    Ok(lib.backup(&name, &pick, sink.as_ref())?.summary("backed up"))
+                                })();
+                                send_recordings_result(&tx, "Back up recordings", res, false);
+                                w();
+                            });
+                        }
+                        Command::RestoreRecordings { pen, dir, files, replace } => {
+                            let tx = msg_tx.clone();
+                            let w = wake.clone();
+                            let sink = make_sink(tx.clone(), Arc::new(AtomicBool::new(false)), mids_bg.clone(), w.clone());
+                            tokio::task::spawn_blocking(move || {
+                                let res = (|| -> anyhow::Result<String> {
+                                    let pen = Pen::open(pen)?;
+                                    let lib = crate::recordings::Library::open(&dir)?;
+                                    let pick: Vec<_> = lib
+                                        .entries()
+                                        .iter()
+                                        .filter(|e| files.contains(&e.file))
+                                        .cloned()
+                                        .collect();
+                                    Ok(lib.restore(&pen, &pick, replace, sink.as_ref())?.summary("restored"))
+                                })();
+                                send_recordings_result(&tx, "Restore recordings", res, true);
+                                w();
+                            });
+                        }
+                        Command::ImportRecordings { dir, files } => {
+                            let tx = msg_tx.clone();
+                            let w = wake.clone();
+                            tokio::task::spawn_blocking(move || {
+                                let res = crate::recordings::Library::open(&dir)
+                                    .and_then(|mut lib| lib.import(&files))
+                                    .map(|o| o.summary("imported"));
+                                send_recordings_result(&tx, "Import recordings", res, false);
+                                w();
+                            });
+                        }
                         Command::CheckAppUpdate { url } => {
                             let api_c = api.clone();
                             let tx = msg_tx.clone();
@@ -972,6 +1043,15 @@ fn make_sink(
     Arc::new(ChannelSink::new(ptx, cancel, cancelled_mids, Some(wake)))
 }
 
+fn send_recordings_result(tx: &mpsc::Sender<WorkerMsg>, title: &str, res: anyhow::Result<String>, rescan_pen: bool) {
+    let (ok, detail) = match res {
+        Ok(s) => (true, s),
+        Err(e) => (false, format!("{e:#}")),
+    };
+    let _ = tx.send(WorkerMsg::ActionFinished { title: title.into(), ok, detail, rescan_pen });
+    let _ = tx.send(WorkerMsg::RecordingsChanged);
+}
+
 /// Where a book's cover is cached, keyed by MID: `<cache>/otter/covers/<mid>.png`.
 pub fn cover_cache_path(key: &str) -> PathBuf {
     let dir = sync::cache_dir().join("covers");
@@ -1006,7 +1086,8 @@ fn scan_pen_blocking(override_path: Option<PathBuf>) -> Result<Option<PenSnapsho
             (p, len)
         })
         .collect();
-    let recordings = pen.recordings();
+    let recordings = crate::recordings::scan_pen(&pen);
+    let pen_name = crate::recordings::pen_name(&pen);
     Ok(Some(PenSnapshot {
         root: pen.root,
         settings,
@@ -1016,5 +1097,6 @@ fn scan_pen_blocking(override_path: Option<PathBuf>) -> Result<Option<PenSnapsho
         junk,
         music,
         recordings,
+        pen_name,
     }))
 }

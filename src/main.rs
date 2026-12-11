@@ -9,6 +9,7 @@ mod index;
 mod kondoo;
 mod pen;
 mod progress;
+mod recordings;
 mod report;
 mod sync;
 mod updater;
@@ -98,6 +99,14 @@ enum Cmd {
     },
     /// Compare pen files with Kondoo's zips byte for byte (CRC; reads every .kii).
     Verify,
+    /// Back up the pen's own recordings (record/, diyrecord/) and restore them.
+    Recordings {
+        #[command(subcommand)]
+        action: RecAction,
+        /// Backup folder (default: the one set in the GUI, else Documents/Otter Recordings).
+        #[arg(long, global = true)]
+        dir: Option<PathBuf>,
+    },
     /// Check for or apply an update to this `otter` binary.
     SelfUpdate {
         /// Release API or JSON manifest URL (overrides saved config).
@@ -116,6 +125,27 @@ enum Cmd {
         /// Print URLs only.
         #[arg(long)]
         no_open: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RecAction {
+    /// Recordings on the pen and in the backup, and which are not backed up yet.
+    List,
+    /// Copy recordings that are not backed up yet into the backup folder.
+    Backup,
+    /// Copy recordings from the backup back onto the pen (all missing ones, or those named).
+    Restore {
+        /// Library file names (as `list` shows them); default: every recording missing on the pen.
+        files: Vec<String>,
+        /// Overwrite a different file that has the same name on the pen.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Add audio files from anywhere (e.g. an old backup) to the backup folder.
+    Import {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
     },
 }
 
@@ -475,6 +505,65 @@ async fn run_cli(pen_arg: Option<PathBuf>, connections: usize, cmd: Cmd) -> Resu
                         it.title,
                         st.unwrap_or_else(|| "identical to Kondoo".into())
                     );
+                }
+            }
+        }
+        Cmd::Recordings { action, dir } => {
+            let dir = dir.unwrap_or_else(|| updater::AppConfig::load().recordings_dir());
+            let mut lib = recordings::Library::open(&dir)?;
+            match action {
+                RecAction::Import { files } => {
+                    let out = lib.import(&files)?;
+                    println!("{} (in {})", out.summary("imported"), dir.display());
+                }
+                action => {
+                    let pen = open_pen(&pen_arg)?;
+                    let name = recordings::pen_name(&pen);
+                    let recs = recordings::scan_pen(&pen);
+                    match action {
+                        RecAction::List => {
+                            println!("Pen {name}: {} recording(s)", recs.len());
+                            for r in &recs {
+                                let mark = if lib.has(&name, r) { "backed up" } else { "NEW" };
+                                println!("  {:<40} {:>10}  {mark}", r.rel, pen::human(r.size));
+                            }
+                            println!("Backup {}: {} recording(s)", dir.display(), lib.entries().len());
+                            for e in lib.entries() {
+                                println!("  {:<40} {:>10}  from {} {}", e.file, pen::human(e.size), e.pen, e.rel);
+                            }
+                        }
+                        RecAction::Backup => {
+                            let new: Vec<_> = lib.missing(&name, &recs).into_iter().cloned().collect();
+                            if new.is_empty() {
+                                println!("all {} recording(s) are backed up in {}", recs.len(), dir.display());
+                            } else {
+                                let out = lib.backup(&name, &new, &progress::CliSink::new())?;
+                                println!("{} (in {})", out.summary("backed up"), dir.display());
+                            }
+                        }
+                        RecAction::Restore { files, replace } => {
+                            let on_pen: BTreeSet<&str> = recs.iter().map(|r| r.rel.as_str()).collect();
+                            let pick: Vec<_> = lib
+                                .entries()
+                                .iter()
+                                .filter(|e| {
+                                    if files.is_empty() {
+                                        !on_pen.contains(e.rel.as_str())
+                                    } else {
+                                        files.iter().any(|f| f == &e.file)
+                                    }
+                                })
+                                .cloned()
+                                .collect();
+                            if pick.is_empty() {
+                                println!("nothing to restore");
+                            } else {
+                                let out = lib.restore(&pen, &pick, replace, &progress::CliSink::new())?;
+                                println!("{}", out.summary("restored"));
+                            }
+                        }
+                        RecAction::Import { .. } => unreachable!(),
+                    }
                 }
             }
         }

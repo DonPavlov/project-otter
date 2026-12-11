@@ -64,13 +64,16 @@ impl TaskState {
 }
 
 impl TaskState {
+    /// Speed over the last few seconds, measured up to now: when data stops
+    /// arriving (a pen that hangs), it falls towards 0 instead of freezing at
+    /// the last value.
     fn speed_bps(&self) -> f64 {
-        if self.samples.len() < 2 {
+        if self.samples.len() < 2 || self.finished.is_some() {
             return 0.0;
         }
         let (t0, b0) = self.samples.front().copied().unwrap();
-        let (t1, b1) = self.samples.back().copied().unwrap();
-        let dt = t1.duration_since(t0).as_secs_f64();
+        let (_, b1) = self.samples.back().copied().unwrap();
+        let dt = Instant::now().duration_since(t0).as_secs_f64();
         if dt <= 0.05 || b1 < b0 {
             0.0
         } else {
@@ -78,7 +81,21 @@ impl TaskState {
         }
     }
 
+    /// How long a pen write has had no progress, once that is noticeable.
+    fn stalled_for(&self) -> Option<Duration> {
+        if self.finished.is_some()
+            || !matches!(self.phase, Phase::WritingToPen | Phase::FlushingFlash)
+        {
+            return None;
+        }
+        let last = self.samples.back().map(|(t, _)| *t).unwrap_or(self.started);
+        Some(last.elapsed()).filter(|d| *d >= Duration::from_secs(3))
+    }
+
     fn eta_secs(&self) -> Option<u64> {
+        if self.stalled_for().is_some() {
+            return None;
+        }
         let speed = self.speed_bps();
         if speed < 1.0 || self.total == 0 || self.pos >= self.total {
             return None;
@@ -111,6 +128,40 @@ struct ReportUi {
     status: Option<(bool, String)>,
     /// A report waiting for the one-time "send automatically?" answer.
     pending: Option<crate::report::Report>,
+}
+
+/// Recordings backup: the library index and what is selected.
+#[derive(Default)]
+struct RecUi {
+    entries: Vec<crate::recordings::Entry>,
+    error: Option<String>,
+    sel_pen: BTreeSet<String>,
+    sel_lib: BTreeSet<String>,
+    replace: bool,
+    /// Pen root and count of recordings not backed up yet, while the question is open.
+    prompt: Option<(PathBuf, usize)>,
+    /// The pen already asked about in this connection.
+    asked_for: Option<PathBuf>,
+}
+
+impl RecUi {
+    fn reload(&mut self, cfg: &AppConfig) {
+        match crate::recordings::Library::open(&cfg.recordings_dir()) {
+            Ok(lib) => {
+                self.entries = lib.entries().to_vec();
+                self.error = None;
+            }
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+        let files: BTreeSet<&String> = self.entries.iter().map(|e| &e.file).collect();
+        self.sel_lib.retain(|f| files.contains(f));
+    }
+
+    fn backed_up(&self, pen: &str, r: &crate::recordings::PenRec) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.pen == pen && e.rel == r.rel && e.size == r.size && e.mtime == r.mtime)
+    }
 }
 
 struct LogLine {
@@ -250,6 +301,7 @@ struct OtterApp {
     tasks: BTreeMap<TaskId, TaskState>,
     logs: VecDeque<LogLine>,
     report: ReportUi,
+    rec: RecUi,
     banner: Option<(bool, String, Instant)>,
     verify_rows: Vec<(String, String, String)>,
 
@@ -298,7 +350,7 @@ impl OtterApp {
                 .load_texture("otter_logo", ci, egui::TextureOptions::LINEAR)
         });
 
-        Self {
+        let mut app = Self {
             cfg,
             dark_mode: true,
             tab: Tab::OnPen,
@@ -333,6 +385,7 @@ impl OtterApp {
             tasks: BTreeMap::new(),
             logs: VecDeque::new(),
             report: ReportUi::default(),
+            rec: RecUi::default(),
             banner: None,
             verify_rows: vec![],
             covers: HashMap::new(),
@@ -351,7 +404,9 @@ impl OtterApp {
             ble_auto_open: true,
             #[cfg(feature = "ble")]
             ble_events: VecDeque::new(),
-        }
+        };
+        app.rec.reload(&app.cfg);
+        app
     }
 
     fn resolve_mid_label(&self, mid: &str) -> String {
@@ -526,6 +581,17 @@ impl OtterApp {
                     Ok(Some(snap)) => {
                         let new_root = self.pen.as_ref().map(|p| &p.root) != Some(&snap.root);
                         let root = snap.root.clone();
+                        if self.cfg.ask_recording_backup && self.rec.asked_for.as_ref() != Some(&root) {
+                            let new = snap
+                                .recordings
+                                .iter()
+                                .filter(|r| !self.rec.backed_up(&snap.pen_name, r))
+                                .count();
+                            if new > 0 {
+                                self.rec.asked_for = Some(root.clone());
+                                self.rec.prompt = Some((root.clone(), new));
+                            }
+                        }
                         self.pen = Some(snap);
                         self.pen_error = None;
                         if new_root {
@@ -550,6 +616,8 @@ impl OtterApp {
                         self.pen = None;
                         self.plan = None;
                         self.auto_synced_root = None;
+                        self.rec.asked_for = None;
+                        self.rec.prompt = None;
                     }
                     Err(e) => {
                         if self.pen_error.as_ref() != Some(&e) {
@@ -560,6 +628,7 @@ impl OtterApp {
                     }
                 },
                 WorkerMsg::ServerVersions(v) => self.server_versions = v,
+                WorkerMsg::RecordingsChanged => self.rec.reload(&self.cfg),
                 WorkerMsg::CatalogLoaded(res) => {
                     self.catalog_loading = false;
                     match res {
@@ -1004,6 +1073,7 @@ impl eframe::App for OtterApp {
             });
 
         self.render_report_window(ctx, &p);
+        self.render_recordings_prompt(ctx, &p);
 
         // Drag-and-drop hover overlay.
         if !ctx.input(|i| i.raw.hovered_files.is_empty()) {
@@ -2873,6 +2943,14 @@ impl OtterApp {
                                         _ => (p.accent, p.accent_soft),
                                     };
                                     pill(ui, &t.phase.short_label(), fg, bg);
+                                    if let Some(d) = t.stalled_for() {
+                                        pill(
+                                            ui,
+                                            &format!("waiting for the pen… {}s", d.as_secs()),
+                                            p.warn,
+                                            p.warn_soft,
+                                        );
+                                    }
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -2908,6 +2986,17 @@ impl OtterApp {
                                         },
                                     );
                                 });
+                                if t.stalled_for().is_some_and(|d| d >= Duration::from_secs(20)) {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "The pen is not accepting data right now. Otter keeps waiting and retries the file if \
+                                             the pen resets. If this keeps happening at the same point, try another USB port or \
+                                             cable (no hub); the pen's memory may be failing there.",
+                                        )
+                                        .size(11.5)
+                                        .color(p.warn),
+                                    );
+                                }
                                 ui.add_space(4.0);
                                 if t.total > 0 {
                                     let frac = (t.pos as f32 / t.total as f32).clamp(0.0, 1.0);
@@ -3097,37 +3186,249 @@ impl OtterApp {
             });
 
             ui.add_space(12.0);
-            card_frame(p).show(ui, |ui| {
-                ui.set_width(ui.available_width());
+            self.render_recordings(ui, p, &pen);
+        });
+    }
+
+    fn backup_recordings(&mut self, rels: Vec<String>) {
+        let Some(pen) = &self.pen else { return };
+        if rels.is_empty() {
+            return;
+        }
+        let _ = self.worker.cmd_tx.send(Command::BackupRecordings {
+            pen: pen.root.clone(),
+            dir: self.cfg.recordings_dir(),
+            rels,
+        });
+    }
+
+    /// "N new recordings, back them up?" after a pen with unsaved recordings connects.
+    fn render_recordings_prompt(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some((root, n)) = self.rec.prompt.clone() else { return };
+        egui::Window::new("Back up recordings?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(440.0)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "The pen has {n} recording(s) that are not backed up yet. Copy them to {} now?",
+                    self.cfg.recordings_dir().display()
+                ));
+                ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(format!(
-                        "Sticker Recordings (record/ & diyrecord/) - {} file(s)",
-                        pen.recordings.len()
-                    ))
-                    .size(15.0)
-                    .strong(),
+                    egui::RichText::new("Recordings only exist on the pen and are easily deleted there. The backup never deletes anything.")
+                        .size(11.5)
+                        .color(p.muted),
                 );
-                ui.add_space(6.0);
-                if pen.recordings.is_empty() {
-                    ui.label(egui::RichText::new("No recordings found on the pen.").color(p.muted));
-                } else {
-                    for (tag, path, len) in &pen.recordings {
-                        ui.horizontal(|ui| {
-                            pill(ui, tag, p.accent, p.accent_soft);
-                            let rel = path.strip_prefix(&pen.root).unwrap_or(path);
-                            ui.label(rel.display().to_string());
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        egui::RichText::new(human(*len)).monospace().color(p.muted),
-                                    );
-                                },
-                            );
-                        });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary_button(p, "Back up")).clicked() {
+                        self.rec.prompt = None;
+                        if let Some(pen) = self.pen.as_ref().filter(|s| s.root == root) {
+                            let rels = pen
+                                .recordings
+                                .iter()
+                                .filter(|r| !self.rec.backed_up(&pen.pen_name, r))
+                                .map(|r| r.rel.clone())
+                                .collect();
+                            self.backup_recordings(rels);
+                        }
                     }
+                    if ui.button("Not now").clicked() {
+                        self.rec.prompt = None;
+                    }
+                    if ui.button("Don't ask again").on_hover_text("Change this under Music & Audio").clicked() {
+                        self.rec.prompt = None;
+                        self.cfg.ask_recording_backup = false;
+                        let _ = self.cfg.save();
+                    }
+                });
+            });
+    }
+
+    fn render_recordings(&mut self, ui: &mut egui::Ui, p: &Palette, pen: &PenSnapshot) {
+        let busy = self.has_active_tasks();
+        let dir = self.cfg.recordings_dir();
+        // On the pen.
+        card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let new_n = pen.recordings.iter().filter(|r| !self.rec.backed_up(&pen.pen_name, r)).count();
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Recordings on the pen ({})", pen.recordings.len()))
+                        .size(15.0)
+                        .strong(),
+                );
+                if new_n > 0 {
+                    pill(ui, &format!("{new_n} not backed up"), p.warn, p.warn_soft);
                 }
             });
+            ui.add_space(6.0);
+            if pen.recordings.is_empty() {
+                ui.label(egui::RichText::new("No recordings on the pen.").color(p.muted));
+                return;
+            }
+            ui.horizontal(|ui| {
+                if ui.small_button("Select all").clicked() {
+                    self.rec.sel_pen = pen.recordings.iter().map(|r| r.rel.clone()).collect();
+                }
+                if ui.small_button("Select not backed up").clicked() {
+                    self.rec.sel_pen = pen
+                        .recordings
+                        .iter()
+                        .filter(|r| !self.rec.backed_up(&pen.pen_name, r))
+                        .map(|r| r.rel.clone())
+                        .collect();
+                }
+                if ui.small_button("None").clicked() {
+                    self.rec.sel_pen.clear();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let n = self.rec.sel_pen.len();
+                    if ui
+                        .add_enabled(n > 0 && !busy, primary_button(p, &format!("Back up selected ({n})")))
+                        .clicked()
+                    {
+                        let rels = self.rec.sel_pen.iter().cloned().collect();
+                        self.backup_recordings(rels);
+                        self.rec.sel_pen.clear();
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            for r in &pen.recordings {
+                ui.horizontal(|ui| {
+                    let mut on = self.rec.sel_pen.contains(&r.rel);
+                    if ui.checkbox(&mut on, "").changed() {
+                        if on {
+                            self.rec.sel_pen.insert(r.rel.clone());
+                        } else {
+                            self.rec.sel_pen.remove(&r.rel);
+                        }
+                    }
+                    pill(ui, r.kind(), p.accent, p.accent_soft);
+                    ui.label(&r.rel);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(human(r.size)).monospace().color(p.muted));
+                        if self.rec.backed_up(&pen.pen_name, r) {
+                            pill(ui, "backed up", p.success, p.success_soft);
+                        } else {
+                            pill(ui, "new", p.warn, p.warn_soft);
+                        }
+                    });
+                });
+            }
+        });
+
+        // In the backup.
+        ui.add_space(12.0);
+        card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Recordings backup ({})", self.rec.entries.len()))
+                        .size(15.0)
+                        .strong(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Change folder…").clicked()
+                        && let Some(d) = rfd::FileDialog::new().set_directory(&dir).pick_folder()
+                    {
+                        self.cfg.recordings_dir = Some(d);
+                        let _ = self.cfg.save();
+                        self.rec.reload(&self.cfg);
+                    }
+                    if ui.small_button("Open folder").clicked() {
+                        let _ = std::fs::create_dir_all(&dir);
+                        crate::report::open(&dir.display().to_string());
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Import files…").small())
+                        .on_hover_text("Add recordings from anywhere, e.g. an old backup, to restore them later")
+                        .clicked()
+                        && let Some(files) = rfd::FileDialog::new()
+                            .add_filter("Audio", &["wav", "WAV", "mp3", "MP3", "amr", "AMR"])
+                            .pick_files()
+                    {
+                        let _ = self.worker.cmd_tx.send(Command::ImportRecordings { dir: dir.clone(), files });
+                    }
+                });
+            });
+            ui.label(egui::RichText::new(dir.display().to_string()).size(11.0).monospace().color(p.muted));
+            if let Some(e) = &self.rec.error {
+                ui.label(egui::RichText::new(e).size(11.5).color(p.danger));
+            }
+            let mut ask = self.cfg.ask_recording_backup;
+            if ui.checkbox(&mut ask, "Ask to back up new recordings when the pen is connected").changed() {
+                self.cfg.ask_recording_backup = ask;
+                let _ = self.cfg.save();
+            }
+            ui.add_space(6.0);
+            if self.rec.entries.is_empty() {
+                ui.label(egui::RichText::new("Nothing backed up yet.").color(p.muted));
+                return;
+            }
+            let on_pen: BTreeSet<&str> = pen.recordings.iter().map(|r| r.rel.as_str()).collect();
+            ui.horizontal(|ui| {
+                if ui.small_button("Select all").clicked() {
+                    self.rec.sel_lib = self.rec.entries.iter().map(|e| e.file.clone()).collect();
+                }
+                if ui.small_button("Select missing on pen").clicked() {
+                    self.rec.sel_lib = self
+                        .rec
+                        .entries
+                        .iter()
+                        .filter(|e| !on_pen.contains(e.rel.as_str()))
+                        .map(|e| e.file.clone())
+                        .collect();
+                }
+                if ui.small_button("None").clicked() {
+                    self.rec.sel_lib.clear();
+                }
+                ui.checkbox(&mut self.rec.replace, "Replace different files with the same name")
+                    .on_hover_text("Off: a different recording already on the pen under that name is kept, and the restore of that one is skipped");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let n = self.rec.sel_lib.len();
+                    if ui
+                        .add_enabled(n > 0 && !busy, primary_button(p, &format!("Restore to pen ({n})")))
+                        .clicked()
+                    {
+                        let _ = self.worker.cmd_tx.send(Command::RestoreRecordings {
+                            pen: pen.root.clone(),
+                            dir: dir.clone(),
+                            files: self.rec.sel_lib.iter().cloned().collect(),
+                            replace: self.rec.replace,
+                        });
+                        self.rec.sel_lib.clear();
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            for e in self.rec.entries.clone() {
+                ui.horizontal(|ui| {
+                    let mut on = self.rec.sel_lib.contains(&e.file);
+                    if ui.checkbox(&mut on, "").changed() {
+                        if on {
+                            self.rec.sel_lib.insert(e.file.clone());
+                        } else {
+                            self.rec.sel_lib.remove(&e.file);
+                        }
+                    }
+                    ui.label(&e.file).on_hover_text(format!(
+                        "From pen {} as {}\nBacked up {}",
+                        e.pen,
+                        e.rel,
+                        e.added.get(..16).unwrap_or(&e.added).replace('T', " ")
+                    ));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(human(e.size)).monospace().color(p.muted));
+                        if !on_pen.contains(e.rel.as_str()) {
+                            pill(ui, "not on pen", p.warn, p.warn_soft);
+                        }
+                    });
+                });
+            }
         });
     }
 
