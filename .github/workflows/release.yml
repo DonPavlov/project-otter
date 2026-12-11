@@ -13,19 +13,25 @@ jobs:
   build:
     name: Build (${{ matrix.asset }})
     runs-on: ${{ matrix.os }}
+    env:
+      # Only whether the secret exists; the token itself is passed to the upload step alone.
+      HAS_SENTRY_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN != '' }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             asset: otter-linux-x86_64
-            bin: target/release/otter
+            bin: target/release-debuginfo/otter
+            debug: target/release-debuginfo/otter
           - os: windows-latest
             asset: otter-windows-x86_64.exe
-            bin: target/release/otter.exe
+            bin: target/release-debuginfo/otter.exe
+            debug: target/release-debuginfo/otter.pdb
           - os: macos-15-intel
             asset: otter-macos-x86_64
-            bin: target/release/otter
+            bin: target/release-debuginfo/otter
+            debug: target/release-debuginfo/otter.dSYM
 
     steps:
       # This repo uses Git's SHA-256 object format; actions/checkout only supports SHA-1.
@@ -52,8 +58,29 @@ jobs:
       - name: Run tests
         run: cargo test --locked
 
+      # Line tables kept so crash stack traces in Sentry are readable (ADR 0011).
       - name: Build release binary
-        run: cargo build --release --locked
+        shell: bash
+        env:
+          # GNU build-id is the debug ID Sentry matches the uploaded ELF by.
+          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-Wl,--build-id' || '' }}
+          # macOS: put the debug info into otter.dSYM.
+          CARGO_PROFILE_RELEASE_DEBUGINFO_SPLIT_DEBUGINFO: ${{ runner.os == 'macOS' && 'packed' || '' }}
+        run: cargo build --profile release-debuginfo --locked
+
+      - name: Upload debug symbols to Sentry
+        if: env.HAS_SENTRY_TOKEN == 'true'
+        shell: bash
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: tinco
+          SENTRY_PROJECT: project-otter
+        run: npx --yes @sentry/cli debug-files upload --include-sources "${{ matrix.debug }}"
+
+      # The shipped binary keeps its debug ID (build-id note / LC_UUID) but not the debug info.
+      - name: Strip shipped binary
+        if: runner.os != 'Windows'
+        run: strip "${{ matrix.bin }}"
 
       - name: Package artifact and SHA-256 checksum
         shell: bash

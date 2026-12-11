@@ -26,3 +26,7 @@ recorded what Otter itself had been doing.
   reports failed commands only with the same consent.
 - **Trigger**: a warning sign at the top right of every screen, red with a count after failures.
   A failure saves a report on its own and, with consent, sends it once per distinct error per session.
+- **Readable crashes**: release CI builds the `release-debuginfo` profile (line tables, not
+  stripped), uploads the debug info (ELF with GNU build-id / PDB / dSYM) plus a source bundle to
+  Sentry with the `SENTRY_AUTH_TOKEN` repository secret, then strips the shipped binary, which keeps
+  its debug ID. The public key is rate-limited to 100 events per hour.
