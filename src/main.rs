@@ -9,7 +9,6 @@ mod index;
 mod kondoo;
 mod pen;
 mod progress;
-#[cfg(feature = "gui")]
 mod report;
 mod sync;
 mod updater;
@@ -182,6 +181,8 @@ fn print_full(p: &sync::FullPlan) {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    // Before any thread or runtime starts, so they all report to the same hub.
+    let _sentry = report::init(updater::AppConfig::load().error_reports);
 
     #[cfg(feature = "gui")]
     if matches!(cli.cmd, None | Some(Cmd::Gui)) {
@@ -210,6 +211,21 @@ fn main() -> Result<()> {
     let res = rt.block_on(run_cli(cli.pen, cli.connections.unwrap_or(4), cmd));
     if let Err(e) = &res {
         diag::error(format!("command failed: {e:#}"));
+        // Sent only when the user agreed to automatic reports (in the GUI).
+        if report::consent() {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            report::send(report::Report {
+                title: format!("CLI: {e}"),
+                markdown: report::redact(&format!(
+                    "## What happened\nCommand `otter {}` failed:\n\n```\n{e:#}\n```\n\n## System\n{}",
+                    args.join(" "),
+                    report::system_info()
+                )),
+                log: report::log_attachment(),
+                screenshot_png: None,
+                manual: false,
+            });
+        }
     }
     res
 }

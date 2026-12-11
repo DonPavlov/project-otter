@@ -14,12 +14,15 @@ recorded what Otter itself had been doing.
 - **Report**: Markdown built from the live app state (system, settings, pen, catalog, update
   check, transfer queue, visible log), the tail of the debug log and, on Linux, kernel USB/storage
   lines from `journalctl -k`. The home directory and user name are replaced before anything is
-  shown or sent. The body stays under 60,000 characters (GitHub's limit is 65,536); the browser
-  link variant is cut to ~5.5 KB and points to the saved files.
-- **Filing**: with a GitHub token (`GITHUB_TOKEN`/`GH_TOKEN` or `gh auth token`) through the issues
-  API; otherwise a pre-filled `issues/new` page. No token is ever compiled into the binary.
-  Every report is saved locally with `screenshot.png` and `otter.log`, since the API cannot attach
-  images.
+  shown or sent. report.md stays under 30,000 characters; otter.log is the last 200 KB.
+- **Sending**: to the project's Sentry (EU region) as an error event with `report.md`, `otter.log`
+  and `screenshot.png` attached. The DSN is compiled in; it can only submit events, so publishing it
+  is safe (abuse is limited by a rate limit on the key). Events carry no host name and no default
+  PII; their messages are redacted too. GitHub issues were rejected because filing them needs a
+  GitHub login, and a token in the binary could be extracted and abused.
+- **Consent**: after the first failure Otter asks once whether to send reports automatically
+  (`error_reports` in the config; changeable under Device & Updates). `before_send` drops every
+  event without that consent, except reports the user sends by hand (`report.kind=manual`). The CLI
+  reports failed commands only with the same consent.
 - **Trigger**: a warning sign at the top right of every screen, red with a count after failures.
-  A failure saves a report on its own; filing it without asking is opt-in (`auto_report_errors`,
-  off by default) and happens once per distinct error per session.
+  A failure saves a report on its own and, with consent, sends it once per distinct error per session.

@@ -11,7 +11,7 @@ Fast, single-binary Rust desktop GUI and CLI manager for SONiX-based optical rea
 - **Unified catalog**: browse, search, filter, install, and update books from both Tessloff's media server and Kondoo Verlag in one interface, plus drag-and-drop import for local `.kii` / `.zip` books and `.mp3` / `.wav` audio.
 - **Fast verified transfers**: 4 parallel resumable HTTP Range connections written directly at offset with SHA-256 / MD5 / CRC32 verification, local caching (`~/.cache/otter`), SSD-first ZIP extraction, paced USB flash flushing, and end-to-end pen SHA-256 verification before atomic rename.
 - **Updates & self-update**: manages book updates, requested titles (`TBD.TXT`), firmware/image updates, and verified HTTPS + SHA-256 self-updates (`otter self-update`).
-- **Privacy & safety**: zero telemetry, `settings.ini` is never modified, Bluetooth links strictly allow `http(s)://`, and `otter clean` removes macOS/Windows filesystem junk.
+- **Privacy & safety**: no telemetry (error reports only with consent, see below), `settings.ini` is never modified, Bluetooth links strictly allow `http(s)://`, and `otter clean` removes macOS/Windows filesystem junk.
 
 ## Build
 ```bash
@@ -72,7 +72,9 @@ Pass `--pen /path/to/mount` to override auto-detection, or `-c N` to adjust para
 ## Problems and error reports
 Otter keeps a small debug log of what happened (pen connects and mounts, transfers and their progress, retries, errors) at `~/.cache/otter/logs/otter.log`. It rotates at 1 MB, so it stays under about 2 MB.
 
-The warning sign at the top right of the window turns red when something failed. Click it to see the report before sending: app state, pen info, transfer queue, recent log, debug log and (Linux) kernel USB messages, with your home folder and user name removed. Otter then files a GitHub issue with your GitHub login (`gh auth login` or `GITHUB_TOKEN`), or opens a pre-filled issue page in the browser. Each report is also saved with a screenshot under `~/.cache/otter/reports/`. Automatic filing on failure is opt-in in the report window.
+The warning sign at the top right of the window turns red when something failed. Click it to see the report before sending: app state, pen info, transfer queue, recent log and (Linux) kernel USB messages, with your home folder and user name removed. **Send report** sends it to the developer's [Sentry](https://sentry.io) (EU region) with `otter.log` and a screenshot attached. A copy is saved under `~/.cache/otter/reports/`.
+
+After the first failure Otter asks once whether to send such reports automatically; change it any time under Device & Updates. Nothing is sent without that consent or a click on **Send report**. Builds can point reports elsewhere with `SENTRY_DSN` (empty turns sending off).
 
 ## Architecture
 Design notes live in [docs/adr/](docs/adr/README.md).

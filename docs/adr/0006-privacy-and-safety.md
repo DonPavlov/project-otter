@@ -2,7 +2,8 @@
 
 Status: accepted
 
-- **Zero telemetry**: `otter` never reads or uploads `LOG.TXT` or pen usage statistics.
+- **No telemetry**: `otter` never reads or uploads `LOG.TXT` or pen usage statistics. The only data
+  that leaves the machine besides downloads are error reports, and only with consent (ADR 0011).
 - **Firmware/image updates**: `otter` only copies official `firmwareV<n>.bin` / `imageisoV<n>.iso`
   files into `configure/` so the pen applies them itself; skip with `--no-software`.
 - **`settings.ini` is read-only**: `otter` never modifies device settings.

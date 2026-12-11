@@ -1,18 +1,109 @@
 //! Problem reports: a Markdown snapshot of what Otter was doing (built by the
-//! GUI), saved locally with a screenshot, and filed as a GitHub issue either
-//! directly (when a GitHub token is available) or through a pre-filled
-//! "new issue" page in the browser. No token is ever built into the binary.
+//! GUI), the debug log and a screenshot, saved locally and sent to the
+//! project's Sentry as attachments of an error event. Nothing leaves the
+//! machine without consent (see `init`).
 
-use crate::api::Client;
-use anyhow::{Context, Result, bail};
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use anyhow::{Context, Result};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// "owner/name" of the project's GitHub repository, from Cargo.toml.
-fn repo_slug() -> &'static str {
-    env!("CARGO_PKG_REPOSITORY")
-        .trim_end_matches('/')
-        .trim_start_matches("https://github.com/")
+/// Where reports go. A DSN can only submit events, not read them, so it is
+/// safe to ship in the binary. `SENTRY_DSN` at run time (or `OTTER_SENTRY_DSN`
+/// at build time) points a build elsewhere; an empty value turns sending off.
+const DEFAULT_DSN: &str =
+    "https://80c431a36358482c835398434d30a5e3@o4512581684625408.ingest.de.sentry.io/4512581692424272";
+
+/// The user agreed to automatic reports. Without it, only reports the user
+/// sends by hand (tagged `report.kind=manual`) pass `before_send`.
+static CONSENT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_consent(on: bool) {
+    CONSENT.store(on, Ordering::Relaxed);
+}
+
+pub fn consent() -> bool {
+    CONSENT.load(Ordering::Relaxed)
+}
+
+/// Starts the Sentry client. Call first thing in `main`, before threads or the
+/// async runtime start, and keep the guard alive until exit (it flushes).
+/// Panics are captured by the SDK; like every event they are only sent with
+/// consent. Events carry no host name and no default PII, and their messages
+/// are redacted like the attachments.
+pub fn init(saved_consent: Option<bool>) -> sentry::ClientInitGuard {
+    set_consent(saved_consent == Some(true));
+    let dsn = std::env::var("SENTRY_DSN")
+        .ok()
+        .or_else(|| option_env!("OTTER_SENTRY_DSN").map(str::to_string))
+        .unwrap_or_else(|| DEFAULT_DSN.to_string());
+    let dsn = if dsn.trim().is_empty() { None } else { dsn.parse().ok() };
+    let mut opts = sentry::ClientOptions::default();
+    opts.dsn = dsn;
+    opts.release = sentry::release_name!();
+    opts.environment = Some(if cfg!(debug_assertions) { "development" } else { "production" }.into());
+    opts.send_default_pii = false;
+    opts.before_send = Some(Arc::new(|mut event| {
+        let manual = event.tags.get("report.kind").map(String::as_str) == Some("manual");
+        if !consent() && !manual {
+            return None;
+        }
+        event.server_name = None;
+        event.message = event.message.map(|m| redact(&m));
+        for ex in event.exception.values.iter_mut() {
+            ex.value = ex.value.as_deref().map(redact);
+        }
+        Some(event)
+    }));
+    sentry::init(opts)
+}
+
+pub struct Report {
+    pub title: String,
+    pub markdown: String,
+    pub log: String,
+    pub screenshot_png: Option<Vec<u8>>,
+    /// Sent by the user from the report window (allowed without standing consent).
+    pub manual: bool,
+}
+
+/// Sends the report as an error event with report.md, otter.log and
+/// screenshot.png attached. Returns the event id, or None when it was not
+/// sent (no consent, or sending is turned off).
+pub fn send(r: Report) -> Option<String> {
+    let id = sentry::with_scope(
+        |scope| {
+            scope.set_tag("report.kind", if r.manual { "manual" } else { "auto" });
+            scope.add_attachment(sentry::protocol::Attachment {
+                buffer: r.markdown.into_bytes(),
+                filename: "report.md".into(),
+                content_type: Some("text/markdown".into()),
+                ..Default::default()
+            });
+            scope.add_attachment(sentry::protocol::Attachment {
+                buffer: r.log.into_bytes(),
+                filename: "otter.log".into(),
+                content_type: Some("text/plain".into()),
+                ..Default::default()
+            });
+            if let Some(png) = r.screenshot_png {
+                scope.add_attachment(sentry::protocol::Attachment {
+                    buffer: png,
+                    filename: "screenshot.png".into(),
+                    content_type: Some("image/png".into()),
+                    ..Default::default()
+                });
+            }
+        },
+        || sentry::capture_message(&redact(&r.title), sentry::Level::Error),
+    );
+    if id.is_nil() {
+        crate::diag::warn("error report not sent (no consent or sending turned off)");
+        None
+    } else {
+        crate::diag::info(format!("error report sent to Sentry, event {id}"));
+        Some(id.simple().to_string())
+    }
 }
 
 /// Removes the home directory and the user name from text that goes into a
@@ -110,6 +201,7 @@ pub fn save(markdown: &str, screenshot_png: Option<&[u8]>) -> Result<PathBuf> {
 }
 
 /// Encodes an RGBA screenshot as PNG.
+#[cfg(feature = "gui")]
 pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     let img = image::RgbaImage::from_raw(width, height, rgba.to_vec())?;
     let mut out = std::io::Cursor::new(Vec::new());
@@ -117,64 +209,9 @@ pub fn encode_png(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
     Some(out.into_inner())
 }
 
-/// GitHub token from GITHUB_TOKEN / GH_TOKEN or a logged-in `gh`, looked up once.
-pub fn token() -> Option<&'static str> {
-    static TOKEN: OnceLock<Option<String>> = OnceLock::new();
-    TOKEN.get_or_init(crate::updater::github_auth_token).as_deref()
-}
-
-/// Files the issue through the GitHub API and returns its web URL.
-pub async fn create_issue(api: &Client, title: &str, body: &str) -> Result<String> {
-    let Some(tok) = token() else {
-        bail!("no GitHub token (log in with `gh auth login` or set GITHUB_TOKEN)");
-    };
-    let url = format!("https://api.github.com/repos/{}/issues", repo_slug());
-    let resp = api
-        .http
-        .post(&url)
-        .bearer_auth(tok)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .json(&serde_json::json!({ "title": title, "body": body }))
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
-        .await
-        .context("contacting GitHub")?;
-    let status = resp.status();
-    let json: serde_json::Value = resp.json().await.unwrap_or_default();
-    if !status.is_success() {
-        bail!(
-            "GitHub refused the issue ({status}): {}",
-            json["message"].as_str().unwrap_or("no details")
-        );
-    }
-    Ok(json["html_url"].as_str().unwrap_or_default().to_string())
-}
-
-/// A pre-filled "new issue" page. Browsers and GitHub cap URL length, so a
-/// long body is cut, with a note to attach the saved report.md.
-pub fn new_issue_url(title: &str, body: &str, saved: Option<&Path>) -> String {
-    const MAX_BODY: usize = 5500;
-    let body = if body.len() > MAX_BODY {
-        let mut cut = MAX_BODY;
-        while !body.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        let where_ = saved
-            .map(|p| redact(&p.join("report.md").display().to_string()))
-            .unwrap_or_else(|| "the saved report.md".into());
-        format!(
-            "{}\n\n…(cut to fit the link; please attach {where_})",
-            &body[..cut]
-        )
-    } else {
-        body.to_string()
-    };
-    let mut url = reqwest::Url::parse(&format!("https://github.com/{}/issues/new", repo_slug()))
-        .expect("static URL");
-    url.query_pairs_mut()
-        .append_pair("title", title)
-        .append_pair("body", &body);
-    url.into()
+/// The debug log as it is attached to a report: the last 200 KB, redacted.
+pub fn log_attachment() -> String {
+    redact(&crate::diag::tail(200 << 10))
 }
 
 /// Opens an https URL or a local folder with the desktop's default handler.
@@ -200,11 +237,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repo_slug_is_owner_and_name() {
-        assert_eq!(repo_slug().split('/').count(), 2);
-    }
-
-    #[test]
     fn redact_removes_home_and_user() {
         let Some(home) = dirs::home_dir() else { return };
         let user = std::env::var("USER").unwrap_or_default();
@@ -214,14 +246,5 @@ mod tests {
         let text = format!("{}/x and /run/media/{user}/PEN", home.display());
         let out = redact(&text);
         assert_eq!(out, "~/x and /run/media/<user>/PEN");
-    }
-
-    #[test]
-    fn issue_url_is_capped_and_encoded() {
-        let body = "x & y ".repeat(5000);
-        let url = new_issue_url("t", &body, None);
-        assert!(url.starts_with("https://github.com/"));
-        assert!(url.len() < 20_000);
-        assert!(!url.contains(" & "));
     }
 }

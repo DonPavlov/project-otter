@@ -98,10 +98,6 @@ pub enum Command {
         info: UpdateInfo,
     },
     UpdateConnections(usize),
-    CreateIssue {
-        title: String,
-        body: String,
-    },
     #[cfg(feature = "ble")]
     StartBle {
         name_filter: Option<String>,
@@ -130,7 +126,6 @@ pub enum WorkerMsg {
     },
     AppUpdateChecked(Result<UpdateInfo, String>),
     AppUpdateApplied(Result<PathBuf, String>),
-    IssueCreated(Result<String, String>),
     Progress(ProgressEvent),
     #[cfg(feature = "ble")]
     Ble(crate::ble::BleEvent),
@@ -877,18 +872,6 @@ impl Worker {
                                     let _ = tx.send(WorkerMsg::CoverReady { key, rgba, size });
                                     w();
                                 }
-                            });
-                        }
-                        Command::CreateIssue { title, body } => {
-                            let api_c = api.clone();
-                            let tx = msg_tx.clone();
-                            let w = wake.clone();
-                            tokio::spawn(async move {
-                                let res = crate::report::create_issue(&api_c, &title, &body)
-                                    .await
-                                    .map_err(|e| format!("{e:#}"));
-                                let _ = tx.send(WorkerMsg::IssueCreated(res));
-                                w();
                             });
                         }
                         Command::CheckAppUpdate { url } => {

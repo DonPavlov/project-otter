@@ -108,8 +108,9 @@ struct ReportUi {
     preview: String,
     screenshot: Option<Vec<u8>>,
     saved_dir: Option<PathBuf>,
-    sending: bool,
     status: Option<(bool, String)>,
+    /// A report waiting for the one-time "send automatically?" answer.
+    pending: Option<crate::report::Report>,
 }
 
 struct LogLine {
@@ -663,23 +664,6 @@ impl OtterApp {
                         self.push_log(LogLevel::Warn, format!("App update check failed: {e}"));
                     }
                 },
-                WorkerMsg::IssueCreated(res) => {
-                    self.report.sending = false;
-                    match res {
-                        Ok(url) => {
-                            self.push_log(LogLevel::Info, format!("Problem report filed: {url}"));
-                            self.report.unreported.clear();
-                            self.report.status = Some((true, format!("Issue created: {url}")));
-                            if !url.is_empty() {
-                                crate::report::open(&url);
-                            }
-                        }
-                        Err(e) => {
-                            self.push_log(LogLevel::Warn, format!("Could not file the report: {e}"));
-                            self.report.status = Some((false, e));
-                        }
-                    }
-                }
                 WorkerMsg::AppUpdateApplied(res) => match res {
                     Ok(path) => {
                         self.app_updated_path = Some(path.clone());
@@ -1089,35 +1073,56 @@ impl OtterApp {
                         ),
                     );
                 }
-                if self.cfg.auto_report_errors
-                    && crate::report::token().is_some()
-                    && self.report.auto_sent.insert(what.clone())
-                    && !self.report.sending
-                {
-                    self.report.sending = true;
-                    let _ = self.worker.cmd_tx.send(Command::CreateIssue {
-                        title: report_title(&what),
-                        body: self.with_screenshot_note(&body, dir.as_deref()),
-                    });
+                let report = crate::report::Report {
+                    title: report_title(&what),
+                    markdown: body,
+                    log: crate::report::log_attachment(),
+                    screenshot_png: png,
+                    manual: false,
+                };
+                match self.cfg.error_reports {
+                    Some(true) => {
+                        if self.report.auto_sent.insert(what.clone()) {
+                            self.send_report(report);
+                        }
+                    }
+                    // Ask once; the answer is kept in the config.
+                    None => self.report.pending = Some(report),
+                    Some(false) => {}
                 }
             }
         }
+    }
+
+    fn send_report(&mut self, report: crate::report::Report) {
+        let manual = report.manual;
+        match crate::report::send(report) {
+            Some(id) => {
+                self.report.unreported.clear();
+                self.push_log(
+                    LogLevel::Info,
+                    format!("Error report sent to the developer (ID {})", &id[..8.min(id.len())]),
+                );
+                self.report.status = Some((true, format!("Sent. Report ID: {id}")));
+            }
+            None if manual => {
+                self.report.status = Some((false, "Not sent: error reporting is turned off in this build.".into()));
+            }
+            None => {}
+        }
+    }
+
+    fn set_error_reports(&mut self, on: bool) {
+        self.cfg.error_reports = Some(on);
+        crate::report::set_consent(on);
+        let _ = self.cfg.save();
+        crate::diag::info(format!("automatic error reports {}", if on { "enabled" } else { "disabled" }));
     }
 
     fn default_report_title(&self) -> String {
         match self.report.unreported.last() {
             Some(e) => report_title(e),
             None => "Problem report".into(),
-        }
-    }
-
-    fn with_screenshot_note(&self, body: &str, dir: Option<&std::path::Path>) -> String {
-        match dir {
-            Some(d) if d.join("screenshot.png").is_file() => format!(
-                "{body}\n## Screenshot\nSaved locally at `{}` (drag it into this issue).\n",
-                crate::report::redact(&d.join("screenshot.png").display().to_string())
-            ),
-            _ => body.to_string(),
         }
     }
 
@@ -1187,14 +1192,18 @@ impl OtterApp {
         let _ = writeln!(s, "## App state");
         let _ = writeln!(
             s,
-            "- Settings: connections {}, parallel {}, keep cache {}, software updates {}, Kondoo {}, auto-sync {}, auto-report {}",
+            "- Settings: connections {}, parallel {}, keep cache {}, software updates {}, Kondoo {}, auto-sync {}, auto reports {}",
             self.cfg.connections,
             self.cfg.parallel,
             self.cfg.keep_cache,
             self.cfg.include_software_updates,
             self.cfg.include_kondoo,
             self.cfg.auto_sync_on_connect,
-            self.cfg.auto_report_errors
+            match self.cfg.error_reports {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "not asked yet",
+            }
         );
         let _ = writeln!(
             s,
@@ -1281,19 +1290,9 @@ impl OtterApp {
                 "<details><summary>Kernel log (USB / storage, last hour)</summary>\n\n```\n{k}\n```\n</details>\n"
             );
         }
-        // The debug log tail fills what is left of the budget: GitHub caps an
-        // issue body at 65,536 characters (a margin is left for the screenshot note).
-        const BODY_LIMIT: usize = 60_000;
-        let room = BODY_LIMIT.saturating_sub(s.len() + 200).min(40_000);
-        if room > 2_000 {
-            let tail = crate::diag::tail(room);
-            let _ = writeln!(
-                s,
-                "<details><summary>Debug log (last {} KB)</summary>\n\n```\n{}\n```\n</details>\n",
-                tail.len() / 1024,
-                tail.trim_end()
-            );
-        }
+        // The debug log travels as an attachment (see report::file_issue). The
+        // body itself stays well under GitHub's 65,536-character cap.
+        const BODY_LIMIT: usize = 30_000;
         let mut s = crate::report::redact(&s);
         if s.len() > BODY_LIMIT {
             let mut cut = BODY_LIMIT;
@@ -1358,12 +1357,51 @@ impl OtterApp {
         ui.add_space(4.0);
     }
 
+    /// The one-time question after the first failure: send reports on their own?
+    fn render_consent_prompt(&mut self, ctx: &egui::Context, p: &Palette) {
+        if self.report.pending.is_none() || self.cfg.error_reports.is_some() {
+            return;
+        }
+        egui::Window::new("Send error reports?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.label("Something went wrong. Should Otter send error reports to the developer automatically, now and in future?");
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "A report holds the error, what Otter showed and did (app state, transfer queue, \
+                         debug log, kernel USB messages) and a screenshot of the Otter window. Your home \
+                         folder and user name are removed. Reports go to Sentry (EU, Germany) and are only \
+                         used to fix bugs. You can change this any time under Device & Updates.",
+                    )
+                    .size(11.5)
+                    .color(p.muted),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary_button(p, "Yes, send reports")).clicked() {
+                        self.set_error_reports(true);
+                        if let Some(r) = self.report.pending.take() {
+                            self.send_report(r);
+                        }
+                    }
+                    if ui.button("No, thanks").clicked() {
+                        self.set_error_reports(false);
+                        self.report.pending = None;
+                    }
+                });
+            });
+    }
+
     fn render_report_window(&mut self, ctx: &egui::Context, p: &Palette) {
+        self.render_consent_prompt(ctx, p);
         if !self.report.window_open {
             return;
         }
         let mut open = true;
-        let has_token = crate::report::token().is_some();
         egui::Window::new("Report a problem")
             .open(&mut open)
             .collapsible(false)
@@ -1387,14 +1425,10 @@ impl OtterApp {
                 }
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(format!(
-                        "This goes into the report (home folder and user name removed){}:",
-                        if self.report.screenshot.is_some() {
-                            ", plus a screenshot saved next to it"
-                        } else {
-                            ""
-                        }
-                    ))
+                    egui::RichText::new(
+                        "Sent as report.md (below), with otter.log (debug log) and screenshot.png attached. \
+                         Home folder and user name are removed.",
+                    )
                     .size(11.5)
                     .color(p.muted),
                 );
@@ -1406,48 +1440,30 @@ impl OtterApp {
                     );
                 });
                 ui.add_space(6.0);
+                let mut auto = self.cfg.error_reports == Some(true);
                 if ui
-                    .checkbox(
-                        &mut self.cfg.auto_report_errors,
-                        "File a GitHub issue automatically when a transfer fails",
-                    )
-                    .on_hover_text("Needs a GitHub login (gh auth login or GITHUB_TOKEN)")
+                    .checkbox(&mut auto, "Send error reports automatically when something fails")
                     .changed()
                 {
-                    let _ = self.cfg.save();
+                    self.set_error_reports(auto);
                 }
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let body = self.report.preview.clone();
                     let title = self.report.title.clone();
-                    let send_label = if has_token {
-                        "Create GitHub issue"
-                    } else {
-                        "Open GitHub issue page"
-                    };
                     if ui
-                        .add_enabled(!self.report.sending, primary_button(p, send_label))
-                        .on_hover_text(if has_token {
-                            "Files the issue with your GitHub login"
-                        } else {
-                            "Opens a pre-filled issue in your browser; attach the screenshot there"
-                        })
+                        .add(primary_button(p, "Send report"))
+                        .on_hover_text("Sends this report with its attachments to the developer (Sentry, EU)")
                         .clicked()
                     {
-                        let dir = crate::report::save(&body, self.report.screenshot.as_deref()).ok();
-                        let full = self.with_screenshot_note(&body, dir.as_deref());
-                        if has_token {
-                            self.report.sending = true;
-                            self.report.status = Some((true, "Sending…".into()));
-                            let _ = self.worker.cmd_tx.send(Command::CreateIssue { title: title.clone(), body: full });
-                        } else {
-                            crate::report::open(&crate::report::new_issue_url(&title, &full, dir.as_deref()));
-                            if let Some(d) = &dir {
-                                crate::report::open(&d.display().to_string());
-                            }
-                            self.report.unreported.clear();
-                        }
-                        self.report.saved_dir = dir;
+                        self.report.saved_dir = crate::report::save(&body, self.report.screenshot.as_deref()).ok();
+                        self.send_report(crate::report::Report {
+                            title,
+                            markdown: body.clone(),
+                            log: crate::report::log_attachment(),
+                            screenshot_png: self.report.screenshot.clone(),
+                            manual: true,
+                        });
                     }
                     if ui.button("Save & open folder").clicked() {
                         match crate::report::save(&body, self.report.screenshot.as_deref()) {
@@ -1460,7 +1476,7 @@ impl OtterApp {
                         }
                     }
                     if ui.button("Copy").clicked() {
-                        ui.ctx().copy_text(format!("# {title}\n\n{body}"));
+                        ui.ctx().copy_text(format!("# {}\n\n{body}", self.report.title));
                     }
                     if ui.button("Clear errors").on_hover_text("Reset the warning sign without reporting").clicked() {
                         self.report.unreported.clear();
@@ -3140,6 +3156,13 @@ impl OtterApp {
                 changed |= ui
                     .checkbox(&mut self.cfg.keep_cache, "Keep verified local download cache (~/.cache/otter) for instant reinstalls")
                     .changed();
+                let mut auto_reports = self.cfg.error_reports == Some(true);
+                if ui
+                    .checkbox(&mut auto_reports, "Send error reports to the developer automatically (Sentry, EU; home folder and user name removed)")
+                    .changed()
+                {
+                    self.set_error_reports(auto_reports);
+                }
                 ui.horizontal(|ui| {
                     let cache_dir = crate::sync::cache_dir();
                     let cache_bytes: u64 = std::fs::read_dir(&cache_dir)
