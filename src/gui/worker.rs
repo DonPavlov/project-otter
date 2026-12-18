@@ -10,6 +10,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookiiPenBrief {
+    pub root: PathBuf,
+    pub label: String,
+    pub space: Option<(u64, u64)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PenSnapshot {
     pub root: PathBuf,
@@ -129,6 +136,7 @@ pub enum Command {
 }
 
 pub enum WorkerMsg {
+    BookiiPensListed(Vec<BookiiPenBrief>),
     PenScanned(Result<Option<PenSnapshot>, String>),
     ServerVersions(ServerVersions),
     CatalogLoaded(Result<Vec<index::Entry>, String>),
@@ -220,34 +228,61 @@ impl Worker {
                             let api_c = api.clone();
                             tokio::spawn(async move {
                                 let res = tokio::task::spawn_blocking(move || {
-                                    let detected = Pen::detect_all().into_iter().next();
+                                    let all_roots = Pen::detect_all();
+                                    let briefs: Vec<BookiiPenBrief> = all_roots
+                                        .iter()
+                                        .map(|r| {
+                                            let label = Pen::open(r.clone())
+                                                .ok()
+                                                .and_then(|p| p.settings().ok())
+                                                .and_then(|s| s.values.get("PenId").cloned())
+                                                .filter(|id| !id.trim().is_empty())
+                                                .map(|id| format!("BOOKii {id}"))
+                                                .unwrap_or_else(|| {
+                                                    r.file_name()
+                                                        .map(|n| n.to_string_lossy().into_owned())
+                                                        .unwrap_or_else(|| "BOOKii".into())
+                                                });
+                                            BookiiPenBrief {
+                                                root: r.clone(),
+                                                label,
+                                                space: crate::pen::fs_space(r),
+                                            }
+                                        })
+                                        .collect();
+                                    let detected = current_root
+                                        .as_ref()
+                                        .filter(|r| all_roots.contains(r))
+                                        .cloned()
+                                        .or_else(|| all_roots.into_iter().next());
                                     if detected == current_root {
-                                        // Still no pen: surface a mount failure if one happened.
-                                        return Pen::mount_problem()
+                                        let prob = Pen::mount_problem()
                                             .filter(|_| detected.is_none())
                                             .map(Err);
+                                        return (briefs, prob);
                                     }
-                                    Some(scan_pen_blocking(detected))
+                                    (briefs, Some(scan_pen_blocking(detected)))
                                 })
                                 .await
-                                .ok()
-                                .flatten();
-                                if let Some(snap) = res {
-                                    let has_pen = matches!(&snap, Ok(Some(_)));
-                                    let _ = tx.send(WorkerMsg::PenScanned(snap));
-                                    w();
-                                    if has_pen {
-                                        let (fw, iso) = tokio::join!(
-                                            api_c.software_version("firmware"),
-                                            api_c.software_version("imageiso")
-                                        );
-                                        let _ =
-                                            tx.send(WorkerMsg::ServerVersions(ServerVersions {
-                                                firmware: fw.ok(),
-                                                image: iso.ok(),
-                                            }));
-                                        w();
+                                .ok();
+                                if let Some((briefs, maybe_snap)) = res {
+                                    let _ = tx.send(WorkerMsg::BookiiPensListed(briefs));
+                                    if let Some(snap) = maybe_snap {
+                                        let has_pen = matches!(&snap, Ok(Some(_)));
+                                        let _ = tx.send(WorkerMsg::PenScanned(snap));
+                                        if has_pen {
+                                            let (fw, iso) = tokio::join!(
+                                                api_c.software_version("firmware"),
+                                                api_c.software_version("imageiso")
+                                            );
+                                            let _ =
+                                                tx.send(WorkerMsg::ServerVersions(ServerVersions {
+                                                    firmware: fw.ok(),
+                                                    image: iso.ok(),
+                                                }));
+                                        }
                                     }
+                                    w();
                                 }
                             });
                         }
@@ -1125,6 +1160,25 @@ fn scan_pen_blocking(override_path: Option<PathBuf>) -> Result<Option<PenSnapsho
         .collect();
     let recordings = crate::recordings::scan_pen(&pen);
     let pen_name = crate::recordings::pen_name(&pen);
+    crate::tiptoi::record_known_pen(crate::tiptoi::KnownPen {
+        kind: crate::tiptoi::PenKind::Bookii,
+        id: pen_name.clone(),
+        label: format!("BOOKii {pen_name}"),
+        firmware: settings
+            .values
+            .get("firmwareVersion")
+            .cloned()
+            .unwrap_or_default(),
+        build: settings
+            .values
+            .get("ImageVersion")
+            .cloned()
+            .unwrap_or_default(),
+        language: settings.values.get("Language").cloned().unwrap_or_default(),
+        rev: crate::tiptoi::PenRev::Unknown,
+        last_seen: chrono::Local::now().to_rfc3339(),
+        last_backup: None,
+    });
     Ok(Some(PenSnapshot {
         root: pen.root,
         settings,

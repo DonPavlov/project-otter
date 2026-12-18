@@ -5,6 +5,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[allow(dead_code)]
+#[path = "../src/testserver.rs"]
+mod testserver;
+
 struct Env {
     dir: tempfile::TempDir,
 }
@@ -49,9 +53,16 @@ impl Env {
     }
 
     fn run(&self, args: &[&str]) -> Output {
+        self.run_env(args, &[])
+    }
+
+    /// Like `run`, with extra variables; localhost stays reachable when NO_PROXY is among them.
+    fn run_env(&self, args: &[&str], vars: &[(&str, &str)]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_otter"))
             .args(args)
             .env("OTTER_HOME", self.home())
+            // Never mount, adopt or repair a real pen that happens to be plugged in.
+            .env("OTTER_NO_AUTOMOUNT", "1")
             // Any server request fails at once instead of reaching the internet.
             .env("HTTPS_PROXY", "http://127.0.0.1:9")
             .env("HTTP_PROXY", "http://127.0.0.1:9")
@@ -59,12 +70,17 @@ impl Env {
             .env_remove("NO_PROXY")
             .env_remove("no_proxy")
             .env_remove("GITHUB_TOKEN")
+            .envs(vars.iter().copied())
             .output()
             .unwrap()
     }
 
     fn ok(&self, args: &[&str]) -> String {
-        let out = self.run(args);
+        self.ok_env(args, &[])
+    }
+
+    fn ok_env(&self, args: &[&str], vars: &[(&str, &str)]) -> String {
+        let out = self.run_env(args, vars);
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(
             out.status.success(),
@@ -200,4 +216,155 @@ fn keeps_logs_in_otter_home() {
     env.ok(&["--pen", s(&pen), "list"]);
     let log = env.home().join("cache").join("logs").join("otter.log");
     assert!(log.is_file(), "no log at {}", log.display());
+}
+
+/// A .gme with the header fields Otter reads: product id at 0x14, version date after the banner.
+fn gme(id: u32, date: &str) -> Vec<u8> {
+    let mut b = vec![0u8; 4096];
+    b[0x14..0x18].copy_from_slice(&id.to_le_bytes());
+    let h = format!("1CHOMPTECH DATA FORMAT CopyRight 2009 Ver2.10.0901{date}GERMAN");
+    b[0x20..0x20 + h.len()].copy_from_slice(h.as_bytes());
+    b
+}
+
+/// A fake tiptoi pen in `<dir>/<name>` with a binary .tiptoi.log (serial, firmware, language, build).
+fn tiptoi_pen_with(env: &Env, name: &str, log: [&str; 4], titles: &[(&str, u32, &str)]) -> PathBuf {
+    let root = env.dir.path().join(name);
+    fs::create_dir_all(&root).unwrap();
+    let mut data = Vec::new();
+    for v in log {
+        let mut r = v.as_bytes().to_vec();
+        r.resize(16, 0xFF);
+        data.extend(r);
+    }
+    fs::write(root.join(".tiptoi.log"), data).unwrap();
+    for (file, id, date) in titles {
+        fs::write(root.join(file), gme(*id, date)).unwrap();
+    }
+    root
+}
+
+fn tiptoi_pen(env: &Env) -> PathBuf {
+    tiptoi_pen_with(env, "tiptoi", ["SER123", "6GE020", "GERMAN", "3202N"], &[("Weltkarte.gme", 57, "20130417")])
+}
+
+#[test]
+fn tiptoi_info_list_backup_remove() {
+    let env = Env::new();
+    let pen = tiptoi_pen(&env);
+    let out = env.ok(&["--pen", s(&pen), "tiptoi", "info"]);
+    assert!(out.contains("SER123") && out.contains("6GE020") && out.contains("Titles:    1"), "{out}");
+    let out = env.ok(&["--pen", s(&pen), "tiptoi", "list"]);
+    assert!(out.contains("20130417") && out.contains("Weltkarte.gme"), "{out}");
+
+    let b = env.dir.path().join("bk");
+    let out = env.ok(&["--pen", s(&pen), "tiptoi", "backup", "--dir", s(&b)]);
+    assert!(out.contains("backup:"), "{out}");
+    assert!(b.join("SER123").is_dir());
+
+    let out = env.run(&["--pen", s(&pen), "tiptoi", "remove", "Weltkarte"]);
+    assert!(!out.status.success() && pen.join("Weltkarte.gme").exists(), "needs --yes");
+    env.ok(&["--pen", s(&pen), "tiptoi", "remove", "57", "--yes"]);
+    assert!(!pen.join("Weltkarte.gme").exists());
+}
+
+#[test]
+fn bookii_command_on_tiptoi_pen_gives_hint() {
+    let env = Env::new();
+    let pen = tiptoi_pen(&env);
+    let out = env.run(&["--pen", s(&pen), "info"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("is a tiptoi pen"), "{err}");
+}
+
+#[test]
+fn tiptoi_catalog_update_add_clean_restore_firmware() {
+    let srv = testserver::Server::start();
+    let fw: Vec<u8> = (0..=255u8).collect();
+    let fw_sum: u32 = fw.iter().map(|&b| b as u32).sum();
+    srv.put(
+        "/tiptoi.csv",
+        format!(
+            "CSV file version,Firmware version,Firmware checksum,Firmware download address\r\n\
+             26092403,6GE027,{fw_sum},{}\r\n\
+             Items._id,Items._version,Items._url,Items._fileName\r\n\
+             57,20141105,{},Weltkarte\r\n\
+             68,20190101,{},QuizSport\r\n\
+             68,20210505,{},WissenQuizzenDinosaurier\r\n\
+             810,20201010,{},WWW_Wald\r\n",
+            srv.url("/Update6E.upd"),
+            srv.url("/Weltkarte.gme"),
+            srv.url("/QuizSport.gme"),
+            srv.url("/WissenQuizzenDinosaurier.gme"),
+            srv.url("/WWW_Wald.gme"),
+        )
+        .as_bytes(),
+    );
+    srv.put("/Weltkarte.gme", &gme(57, "20141105"));
+    srv.put("/QuizSport.gme", &gme(68, "20190101"));
+    srv.put("/WissenQuizzenDinosaurier.gme", &gme(68, "20210505"));
+    srv.put("/WWW_Wald.gme", &gme(810, "20201010"));
+    srv.put("/Update6E.upd", &fw);
+
+    let csv_url = srv.url("/tiptoi.csv");
+    let vars = [
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("OTTER_TIPTOI_CATALOG_URL", csv_url.as_str()),
+    ];
+    let env = Env::new();
+    let ok = |args: &[&str]| env.ok_env(args, &vars);
+
+    let out = ok(&["tiptoi", "catalog", "wieso"]);
+    assert!(out.contains("WWW_Wald") && out.contains("1 title(s)"), "{out}");
+
+    let pen = tiptoi_pen_with(
+        &env,
+        "tiptoi",
+        ["SER_R3", "N0038MT", "GERMAN", "3202N"],
+        &[("Weltkarte.gme", 57, "20130417"), ("QuizSport.gme", 68, "20190101")],
+    );
+    fs::create_dir_all(pen.join(".Spotlight-V100")).unwrap();
+    fs::write(pen.join(".Spotlight-V100/Store-V2"), b"x").unwrap();
+    fs::write(pen.join("._Weltkarte.gme"), b"x").unwrap();
+    fs::write(pen.join("leftover.gme.part"), b"x").unwrap();
+    let p = s(&pen);
+
+    let out = ok(&["--pen", p, "tiptoi", "list"]);
+    let line = |name: &str| out.lines().find(|l| l.contains(name)).unwrap_or_default().to_string();
+    assert!(line("Weltkarte.gme").contains("update available"), "{out}");
+    // Shares id 68 with a newer title; must not be offered that one.
+    assert!(line("QuizSport.gme").contains("up to date"), "{out}");
+
+    let out = ok(&["--pen", p, "tiptoi", "update"]);
+    assert!(out.contains("installed Weltkarte.gme") && !out.contains("Dinosaurier"), "{out}");
+    assert_eq!(fs::read(pen.join("Weltkarte.gme")).unwrap(), gme(57, "20141105"));
+
+    ok(&["--pen", p, "tiptoi", "add", "WWW_Wald"]);
+    assert_eq!(fs::read(pen.join("WWW_Wald.gme")).unwrap(), gme(810, "20201010"));
+
+    let bad = env.dir.path().join("bad.gme");
+    fs::write(&bad, vec![0u8; 4096]).unwrap();
+    assert!(!env.run_env(&["--pen", p, "tiptoi", "import", s(&bad)], &vars).status.success());
+    assert!(!pen.join("bad.gme").exists());
+
+    let out = ok(&["--pen", p, "tiptoi", "clean", "--yes"]);
+    assert!(out.contains("removed 3 item(s)"), "{out}");
+    assert!(pen.join("Weltkarte.gme").is_file() && pen.join(".tiptoi.log").is_file());
+
+    let bk = env.dir.path().join("bk");
+    ok(&["--pen", p, "tiptoi", "backup", "--dir", s(&bk)]);
+    ok(&["--pen", p, "tiptoi", "remove", "WWW_Wald", "--yes"]);
+    let snap = fs::read_dir(bk.join("SER_R3")).unwrap().flatten().next().unwrap().path();
+    let out = ok(&["--pen", p, "tiptoi", "restore", s(&snap)]);
+    assert!(out.contains("WWW_Wald.gme") && pen.join("WWW_Wald.gme").is_file(), "{out}");
+
+    // Rev 3 hardware is never offered the Rev 12 firmware.
+    let out = ok(&["--pen", p, "tiptoi", "firmware", "--install"]);
+    assert!(out.contains("not compatible"), "{out}");
+    assert!(!fs::read_dir(&pen).unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "upd")));
+
+    let r12 = tiptoi_pen_with(&env, "tiptoi12", ["SER_R12", "6GE020", "GERMAN", "AK3750C"], &[]);
+    let out = ok(&["--pen", s(&r12), "tiptoi", "firmware", "--install"]);
+    assert!(out.contains("staged Update6E.upd"), "{out}");
+    assert_eq!(fs::read(r12.join("Update6E.upd")).unwrap(), fw);
 }

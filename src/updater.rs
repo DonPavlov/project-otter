@@ -38,6 +38,12 @@ pub struct AppConfig {
     pub always_backup_recordings: bool,
     /// A recordings backup exists in `recordings_dir`; if its index vanishes, the folder is missing.
     pub recordings_backup_made: bool,
+    /// Store shown in the GUI: "bookii" (Tessloff, Kondoo) or "tiptoi".
+    pub store: String,
+    /// Serial of the tiptoi pen used last.
+    pub tiptoi_pen: Option<String>,
+    /// Backup folder for tiptoi pens (None = Documents/Otter tiptoi Backups).
+    pub tiptoi_backup_dir: Option<PathBuf>,
 }
 
 impl Default for AppConfig {
@@ -56,6 +62,9 @@ impl Default for AppConfig {
             recordings_dir: None,
             always_backup_recordings: false,
             recordings_backup_made: false,
+            store: "bookii".into(),
+            tiptoi_pen: None,
+            tiptoi_backup_dir: None,
         }
     }
 }

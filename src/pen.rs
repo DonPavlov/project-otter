@@ -72,6 +72,23 @@ mod automount {
     static PROBLEM: Mutex<Option<String>> = Mutex::new(None);
     /// A repair done while mounting, to tell the user once.
     static REPAIRED: Mutex<Option<String>> = Mutex::new(None);
+    /// Volumes never to fsck (macOS nodes of tiptoi pens). A repair turns the pen's
+    /// unreferenced firmware clusters into FSCK*.REC files and drops its lowercase label.
+    #[cfg(target_os = "macos")]
+    static NO_FSCK: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+    /// Set in tests and smoke runs so real pens are never mounted, adopted or repaired.
+    fn disabled() -> bool {
+        std::env::var_os("OTTER_NO_AUTOMOUNT").is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_tiptoi_dev(dev: &str) -> bool {
+        ["device/vendor", "../device/vendor"].iter().any(|v| {
+            fs::read_to_string(format!("/sys/class/block/{dev}/{v}"))
+                .is_ok_and(|s| s.trim().eq_ignore_ascii_case("Tiptoi"))
+        })
+    }
 
     pub fn take_repair_note() -> Option<String> {
         REPAIRED.lock().unwrap().take()
@@ -81,9 +98,16 @@ mod automount {
     /// shared by every Otter process (GUI and CLI). Only these are switched
     /// between read-only and writable; a pen mounted by the user is left alone.
     #[cfg(target_os = "linux")]
+    fn diskseq_of(dev: &str) -> Option<String> {
+        fs::read_to_string(format!("/sys/class/block/{dev}/diskseq"))
+            .or_else(|_| fs::read_to_string(format!("/sys/class/block/{dev}/../diskseq")))
+            .ok()
+    }
+
+    #[cfg(target_os = "linux")]
     fn owned_marker(node: &str) -> Option<std::path::PathBuf> {
         let dev = node.trim_start_matches("/dev/");
-        let seq = fs::read_to_string(format!("/sys/class/block/{dev}/../diskseq")).ok()?;
+        let seq = diskseq_of(dev)?;
         let dir = otter_run_dir();
         fs::create_dir_all(&dir).ok()?;
         Some(dir.join(format!("owned-{dev}-{}", seq.trim())))
@@ -113,6 +137,7 @@ mod automount {
     #[cfg(target_os = "macos")]
     fn is_pen(mp: &std::path::Path) -> bool {
         super::find_ci(&super::find_ci(mp, "configure"), "settings.ini").is_file()
+            || crate::tiptoi::is_tiptoi_root(mp)
     }
 
     #[cfg(target_os = "linux")]
@@ -225,6 +250,10 @@ mod automount {
     /// Checks an unmounted pen volume ("/dev/disk4s1") and repairs it when damaged.
     #[cfg(target_os = "macos")]
     pub fn check_and_repair(node: &str) -> Result<Option<String>, String> {
+        if NO_FSCK.lock().unwrap().get_or_insert_with(HashSet::new).contains(node) {
+            crate::diag::info(format!("{node} is a tiptoi pen; not checking its filesystem"));
+            return Ok(None);
+        }
         if diskutil(&["verifyVolume", node]).is_ok() {
             return Ok(None);
         }
@@ -437,6 +466,10 @@ mod automount {
     /// note for the user when something was repaired.
     #[cfg(target_os = "linux")]
     pub fn check_and_repair(dev: &str) -> Result<Option<String>, String> {
+        if is_tiptoi_dev(dev) {
+            crate::diag::info(format!("/dev/{dev} is a tiptoi pen; not checking its filesystem"));
+            return Ok(None);
+        }
         match udisks_fs(dev, "Check")? {
             true => Ok(None),
             false => {
@@ -485,7 +518,7 @@ mod automount {
         };
         crate::diag::warn(format!("repairing the filesystem of {node} (mounted at {mp})"));
         // Mark it as tried so automount does not mount it again meanwhile.
-        if let Ok(seq) = fs::read_to_string(format!("/sys/class/block/{dev}/../diskseq")) {
+        if let Some(seq) = diskseq_of(&dev) {
             TRIED
                 .lock()
                 .unwrap()
@@ -518,6 +551,9 @@ mod automount {
     /// every poll; `forget` clears that for an explicit retry.
     #[cfg(target_os = "linux")]
     pub fn run() {
+        if disabled() {
+            return;
+        }
         let mounts = mounts();
         let Ok(blocks) = fs::read_dir("/sys/block") else {
             return;
@@ -531,7 +567,8 @@ mod automount {
                 continue;
             }
             let vendor = fs::read_to_string(sys.join("device/vendor")).unwrap_or_default();
-            if !vendor.trim().eq_ignore_ascii_case("SONiX") {
+            let v = vendor.trim();
+            if !v.eq_ignore_ascii_case("SONiX") && !v.eq_ignore_ascii_case("Tiptoi") {
                 continue;
             }
             seen_pen = true;
@@ -574,7 +611,7 @@ mod automount {
                 {
                     continue;
                 }
-                crate::diag::info(format!("automount: trying {node} (SONiX pen)"));
+                crate::diag::info(format!("automount: trying {node} ({v} pen)"));
                 // A write cut off by a hanging pen can leave the FAT damaged; Linux then
                 // turns the pen read-only on the first write. Check before mounting.
                 match check_and_repair(&dev) {
@@ -616,6 +653,9 @@ mod automount {
     /// plug-in, and idle pens back to read-only after a write.
     #[cfg(target_os = "macos")]
     pub fn run() {
+        if disabled() {
+            return;
+        }
         let pens: Vec<Mount> = {
             // Not in the middle of another process's remount, where the pen is briefly gone.
             let _lock = mount_lock();
@@ -628,6 +668,9 @@ mod automount {
             tried.retain(|k| pens.iter().any(|m| *k == format!("adopt:{}", m.node)));
         }
         for m in &pens {
+            if crate::tiptoi::is_tiptoi_root(&m.mp) {
+                NO_FSCK.lock().unwrap().get_or_insert_with(HashSet::new).insert(m.node.clone());
+            }
             if !m.ro
                 && !writing()
                 && TRIED
@@ -647,6 +690,9 @@ mod automount {
     #[cfg(target_os = "macos")]
     pub fn repair_mounted(path: &std::path::Path) -> Result<PathBuf, String> {
         let m = mount_of(path).ok_or_else(|| format!("{} is not on a mounted device", path.display()))?;
+        if crate::tiptoi::is_tiptoi_root(&m.mp) {
+            NO_FSCK.lock().unwrap().get_or_insert_with(HashSet::new).insert(m.node.clone());
+        }
         let _lock = mount_lock();
         crate::diag::warn(format!("repairing the filesystem of {} (mounted at {})", m.node, m.mp.display()));
         unmount(&m.node).map_err(|e| format!("could not unmount the pen for the repair: {e}"))?;
@@ -755,6 +801,45 @@ impl Pen {
     pub fn retry_mount() {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         automount::forget();
+    }
+
+    pub(crate) fn ensure_automount() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        automount::run();
+    }
+
+    /// Unmounts and safely ejects the pen mounted at `root`.
+    pub fn eject(root: &Path) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let m = automount::mount_of(root).context("pen is not mounted")?;
+            let o = std::process::Command::new("udisksctl")
+                .args(["unmount", "--no-user-interaction", "-b", &m.node])
+                .output()?;
+            if !o.status.success() {
+                bail!("{}", String::from_utf8_lossy(&o.stderr).trim());
+            }
+            let _ = std::process::Command::new("udisksctl")
+                .args(["power-off", "--no-user-interaction", "-b", &m.node])
+                .output();
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let m = automount::mount_of(root).context("pen is not mounted")?;
+            let o = std::process::Command::new("/usr/sbin/diskutil")
+                .args(["eject", &m.node])
+                .output()?;
+            if !o.status.success() {
+                bail!("{}", String::from_utf8_lossy(&o.stderr).trim());
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = root;
+            bail!("eject through your system's safely-remove hardware icon")
+        }
     }
 
     /// Makes the pen writable until the returned guard is dropped (Linux and macOS).

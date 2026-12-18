@@ -14,6 +14,8 @@ mod progress;
 mod recordings;
 mod report;
 mod sync;
+mod tiptoi;
+mod tiptoi_cli;
 #[cfg(test)]
 mod testserver;
 mod updater;
@@ -26,8 +28,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Project Otter, an unofficial manager for SONiX-based reading pens: unified GUI + CLI for Tessloff and Kondoo Verlag books,
-/// firmware updates, Bluetooth links, and self-updates.
+/// Project Otter, an unofficial manager for optical reading pens (BOOKii and tiptoi): GUI + CLI for books
+/// and titles, firmware updates, Bluetooth links, and self-updates.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -111,6 +113,11 @@ enum Cmd {
         #[arg(long, global = true)]
         dir: Option<PathBuf>,
     },
+    /// tiptoi pens: titles, updates, backup (a separate store from BOOKii).
+    Tiptoi {
+        #[command(subcommand)]
+        action: tiptoi_cli::TipAction,
+    },
     /// Check for or apply an update to this `otter` binary.
     SelfUpdate {
         /// Release API or JSON manifest URL (overrides saved config).
@@ -174,8 +181,23 @@ struct SyncOpts {
 
 fn open_pen(p: &Option<PathBuf>) -> Result<Pen> {
     match p {
-        Some(p) => Pen::open(p.clone()),
-        None => Pen::detect(),
+        Some(p) => match Pen::open(p.clone()) {
+            Ok(pen) => Ok(pen),
+            Err(e) if tiptoi::is_tiptoi_root(p) => {
+                bail!("{e}\nhint: {} is a tiptoi pen — use `otter --pen {} tiptoi <cmd>` or launch `otter`", p.display(), p.display());
+            }
+            Err(e) => Err(e),
+        },
+        None => match Pen::detect() {
+            Ok(pen) => Ok(pen),
+            Err(e) => {
+                let tips = tiptoi::TiptoiPen::detect_all();
+                if let Some(tp) = tips.first() {
+                    bail!("{e}\nhint: tiptoi pen {} is connected — use `otter tiptoi ...` or launch `otter`", tp.display_name());
+                }
+                Err(e)
+            }
+        },
     }
 }
 
@@ -312,6 +334,7 @@ async fn run_cli(pen_arg: Option<PathBuf>, connections: usize, cmd: Cmd) -> Resu
     match cmd {
         #[cfg(feature = "gui")]
         Cmd::Gui => unreachable!(),
+        Cmd::Tiptoi { action } => tiptoi_cli::run(pen_arg, action).await?,
         Cmd::Info => {
             let pen = open_pen(&pen_arg)?;
             let s = pen.settings()?;

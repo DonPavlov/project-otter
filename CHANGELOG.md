@@ -2,6 +2,19 @@
 
 All notable changes to Project Otter. Versions follow [semantic versioning](https://semver.org).
 
+## 0.8.9 (2026-12-18)
+
+### New
+- **tiptoi pens.** Otter now also manages tiptoi pens. A switch at the top of the sidebar picks BOOKii or tiptoi; each shows only its own pens and titles, so nothing ends up on the wrong pen.
+- See the titles on a tiptoi pen and which ones have an update, search the catalog, install, update or remove titles, and drop your own `.gme` files onto the window.
+- Back up a whole tiptoi pen and put titles back from a backup. Unchanged files are stored only once.
+- Firmware for a tiptoi pen is offered only if it is made for exactly that pen, and only after its checksum is verified.
+- All connected pens, of both kinds, are listed together in the sidebar. A pen you plug in is selected by itself.
+- The same commands on the command line: `otter tiptoi ...`.
+
+### Changed
+- Transfers of both kinds of pens show in one bar at the bottom, whichever store you are looking at.
+
 ## 0.2.8 (2026-12-11)
 
 ### Changed

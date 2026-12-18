@@ -4,13 +4,14 @@
 
 # Project Otter (`otter`)
 
-Fast, single-binary Rust desktop GUI and CLI manager for SONiX-based optical reading pens. Works with BOOKii® pens, not affiliated.
+Fast, single-binary Rust desktop GUI and CLI manager for optical reading pens. Works with BOOKii® and tiptoi® pens. BOOKii is a trademark of Tessloff Verlag, tiptoi of Ravensburger; this project is not affiliated with either.
 
 ## Features
 - **One binary, GUI + CLI**: run `otter` (or `otter gui`) for the cross-platform desktop app (Linux, Windows, macOS), or use any CLI subcommand.
 - **Unified catalog**: browse, search, filter, install, and update books from both Tessloff's media server and Kondoo Verlag in one interface, plus drag-and-drop import for local `.kii` / `.zip` books and `.mp3` / `.wav` audio.
 - **Fast verified transfers**: 4 parallel resumable HTTP Range connections written directly at offset with SHA-256 / MD5 / CRC32 verification, local caching (`~/.cache/otter`), SSD-first ZIP extraction, paced USB flash flushing, and end-to-end pen SHA-256 verification before atomic rename.
 - **Updates & self-update**: manages book updates, requested titles (`TBD.TXT`), firmware/image updates, and verified HTTPS + SHA-256 self-updates (`otter self-update`).
+- **tiptoi pens**: a separate store for tiptoi pens (switch at the top of the sidebar): titles on the pen with update status, the public title catalog, install/update/remove, import of local `.gme` files, junk cleanup, whole-pen backups and restore, and firmware staging only for the pen's own hardware revision. Several connected pens of both kinds show up in one list. See [ADR 0014](docs/adr/0014-tiptoi-pen-support.md).
 - **Privacy & safety**: no telemetry (error reports only with consent, see below), `settings.ini` is never modified, Bluetooth links strictly allow `http(s)://`, and `otter clean` removes macOS/Windows filesystem junk.
 
 ## Build
@@ -78,9 +79,23 @@ otter recordings backup     # copy recordings that are not backed up yet
 otter recordings restore    # put recordings missing on the pen back (--replace to overwrite)
 otter listen
 otter self-update
+
+# tiptoi pens
+otter tiptoi pens                 # connected tiptoi pens
+otter tiptoi info                 # serial, revision, firmware, storage
+otter tiptoi list                 # titles on the pen and their update status
+otter tiptoi catalog bauernhof    # search the catalog (--category, --refresh)
+otter tiptoi add "WWW Bauernhof"  # install by name or id
+otter tiptoi import title.gme     # copy a local .gme onto the pen
+otter tiptoi update               # update every outdated title
+otter tiptoi clean --yes          # remove OS junk and leftover .part files
+otter tiptoi backup               # back up the whole pen (--dir to choose where)
+otter tiptoi restore <backup>     # put missing titles back (--replace to overwrite)
+otter tiptoi firmware             # firmware status (--install to stage a matching update)
+otter tiptoi eject
 ```
 
-Pass `--pen /path/to/mount` to override auto-detection, or `-c N` to adjust parallel connections per file (default `4`).
+Pass `--pen /path/to/mount` (for tiptoi pens also the serial) to override auto-detection, or `-c N` to adjust parallel connections per file (default `4`).
 
 ## Recordings backup
 Recordings made with the pen exist only on the pen. Under **Music & Audio**, Otter backs them up to a folder on the computer (default `Documents/Otter Recordings`, changeable) and puts them back on the pen. Select single recordings or all of them. When the pen has new recordings, Otter offers to back them up in one quiet line (or does it without asking, if you choose **Always**), always into the same folder; if that folder is missing (say, its drive is not connected), Otter says so instead of starting a second backup. Recordings deleted on the pen can be put back with **Restore deleted from pen**; Otter never asks about them on its own. The backup never deletes anything, keeps both versions when the pen reuses a name, and only compares names, sizes and dates to see what is new.
@@ -94,6 +109,11 @@ After the first failure Otter asks once whether to send such reports automatical
 
 ## Architecture
 Design notes live in [docs/adr/](docs/adr/README.md).
+
+The pen support was reverse engineered with AI agents, by reading the pens' own files (read-only,
+after a verified backup), the publishers' public download lists, and for interoperability only
+the vendor apps' file layout and compatibility rules. No vendor code, firmware or private server
+interface is part of this project.
 
 ## License
 [MIT](LICENSE)

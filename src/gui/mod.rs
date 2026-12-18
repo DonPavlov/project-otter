@@ -1,4 +1,5 @@
 mod theme;
+mod tiptoi;
 mod worker;
 
 use crate::index;
@@ -321,6 +322,9 @@ pub fn run(
 
 struct OtterApp {
     cfg: AppConfig,
+    /// Which store/pen family is shown: BOOKii (Tessloff, Kondoo) or tiptoi.
+    tiptoi_mode: bool,
+    tip: tiptoi::TiptoiUi,
     dark_mode: bool,
     tab: Tab,
     worker: Worker,
@@ -328,6 +332,10 @@ struct OtterApp {
     pen_override: Option<PathBuf>,
     pen: Option<PenSnapshot>,
     pen_error: Option<String>,
+    bookii_pens: Vec<worker::BookiiPenBrief>,
+    prev_bookii_roots: HashSet<PathBuf>,
+    prev_tiptoi_roots: HashSet<PathBuf>,
+    polls_initialized: bool,
     last_pen_poll: Instant,
     auto_synced_root: Option<PathBuf>,
     server_versions: ServerVersions,
@@ -387,9 +395,25 @@ impl OtterApp {
     fn new(cc: &eframe::CreationContext<'_>, cfg: AppConfig, initial_pen: Option<PathBuf>) -> Self {
         let ctx = cc.egui_ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
+        let tip_wake: Arc<dyn Fn() + Send + Sync> = {
+            let c = cc.egui_ctx.clone();
+            Arc::new(move || c.request_repaint())
+        };
+        let initial_is_tiptoi = initial_pen
+            .as_deref()
+            .is_some_and(crate::tiptoi::is_tiptoi_root);
+        let tip_selected = if initial_is_tiptoi {
+            initial_pen.as_ref().map(|p| p.display().to_string())
+        } else {
+            cfg.tiptoi_pen.clone()
+        };
+        let mut tip = tiptoi::TiptoiUi::new(tip_wake, tip_selected, cfg.tiptoi_backup_dir.clone());
+        tip.poll_pens();
+        let tiptoi_mode = initial_is_tiptoi || cfg.store == "tiptoi";
         let worker = Worker::spawn(&cfg, wake);
 
-        let _ = worker.cmd_tx.send(Command::ScanPen(initial_pen.clone()));
+        let bookii_init = if initial_is_tiptoi { None } else { initial_pen.clone() };
+        let _ = worker.cmd_tx.send(Command::ScanPen(bookii_init.clone()));
         let _ = worker.cmd_tx.send(Command::LoadCatalog {
             refresh: false,
             with_kondoo: cfg.include_kondoo,
@@ -410,12 +434,18 @@ impl OtterApp {
 
         let mut app = Self {
             cfg,
+            tiptoi_mode,
+            tip,
             dark_mode: true,
             tab: Tab::OnPen,
             worker,
-            pen_override: initial_pen,
+            pen_override: bookii_init,
             pen: None,
             pen_error: None,
+            bookii_pens: Vec::new(),
+            prev_bookii_roots: HashSet::new(),
+            prev_tiptoi_roots: HashSet::new(),
+            polls_initialized: false,
             last_pen_poll: Instant::now(),
             auto_synced_root: None,
             server_versions: ServerVersions {
@@ -641,6 +671,9 @@ impl OtterApp {
     fn poll_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.worker.msg_rx.try_recv() {
             match msg {
+                WorkerMsg::BookiiPensListed(list) => {
+                    self.bookii_pens = list;
+                }
                 WorkerMsg::PenScanned(res) => {
                     if let Some(note) = crate::pen::Pen::take_repair_note() {
                         self.push_log(LogLevel::Warn, note.clone());
@@ -990,6 +1023,28 @@ impl OtterApp {
         if dropped.is_empty() {
             return;
         }
+        if self.tiptoi_mode {
+            let mut gmes = Vec::new();
+            let mut wrong = false;
+            for p in dropped {
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+                if ext == "gme" {
+                    gmes.push(p);
+                } else if matches!(ext.as_str(), "kii" | "zip" | "mp3" | "wav") {
+                    wrong = true;
+                }
+            }
+            if !gmes.is_empty() {
+                self.tip.import_files(gmes);
+            } else if wrong {
+                self.tip.banner = Some((
+                    false,
+                    "tiptoi mode uses .gme titles; switch to BOOKii mode for .kii/.zip books or music.".into(),
+                    Instant::now(),
+                ));
+            }
+            return;
+        }
         let Some(pen) = &self.pen else {
             self.banner = Some((
                 false,
@@ -1000,6 +1055,7 @@ impl OtterApp {
         };
         let mut music = vec![];
         let mut books = vec![];
+        let mut saw_gme = false;
         for p in dropped {
             let ext = p
                 .extension()
@@ -1009,8 +1065,17 @@ impl OtterApp {
             match ext.as_str() {
                 "mp3" | "wav" => music.push(p),
                 "kii" | "zip" | "png" | "txt" => books.push(p),
+                "gme" => saw_gme = true,
                 _ => {}
             }
+        }
+        if saw_gme && music.is_empty() && books.is_empty() {
+            self.banner = Some((
+                false,
+                "BOOKii mode uses .kii/.zip books; switch to tiptoi mode for .gme titles.".into(),
+                Instant::now(),
+            ));
+            return;
         }
         if self.has_active_tasks() {
             return;
@@ -1044,6 +1109,7 @@ impl eframe::App for OtterApp {
         self.poll_messages(ctx);
         self.handle_screenshots(ctx);
         if !self.has_active_tasks()
+            && !self.tip.has_active_job()
             && let Some(info) = self.app_update_pending.take()
         {
             let _ = self.worker.cmd_tx.send(Command::ApplyAppUpdate { info });
@@ -1055,12 +1121,47 @@ impl eframe::App for OtterApp {
         } else {
             ctx.request_repaint_after(Duration::from_secs(2));
         }
-        if !self.has_active_tasks() && self.last_pen_poll.elapsed() >= Duration::from_secs(2) {
+        let idle = !self.has_active_tasks() && !self.tip.has_active_job();
+        if idle && self.last_pen_poll.elapsed() >= Duration::from_secs(2) {
             self.last_pen_poll = Instant::now();
             if self.pen_override.is_none() {
                 let _ = self.worker.cmd_tx.send(Command::PollPen {
                     current_root: self.pen.as_ref().map(|s| s.root.clone()),
                 });
+            }
+        }
+        self.tip.tick(ctx, false);
+
+        // Hot-swap detection across both BOOKii and tiptoi pens (ideal for single-cable swaps).
+        let curr_b: HashSet<PathBuf> = self.bookii_pens.iter().map(|b| b.root.clone()).collect();
+        let curr_t: HashSet<PathBuf> = self.tip.pens.iter().map(|t| t.root.clone()).collect();
+        if self.polls_initialized && idle {
+            if let Some(new_t) = self.tip.pens.iter().find(|t| !self.prev_tiptoi_roots.contains(&t.root)) {
+                let k = new_t.key();
+                self.tip.select_key(k);
+                self.set_tiptoi_mode(true);
+            } else if let Some(new_b) = curr_b.iter().find(|r| !self.prev_bookii_roots.contains(*r)) {
+                let r = new_b.clone();
+                let _ = self.worker.cmd_tx.send(Command::ScanPen(Some(r)));
+                self.set_tiptoi_mode(false);
+            }
+        }
+        self.prev_bookii_roots = curr_b;
+        self.prev_tiptoi_roots = curr_t;
+        if !self.bookii_pens.is_empty() || !self.tip.pens.is_empty() {
+            self.polls_initialized = true;
+        }
+
+        if self.tiptoi_mode {
+            let sel = self.tip.pen().map(|p| p.log.serial.clone()).filter(|s| !s.is_empty());
+            if (sel.is_some() && sel != self.cfg.tiptoi_pen)
+                || self.cfg.tiptoi_backup_dir.as_ref() != Some(&self.tip.backup_dir)
+            {
+                if sel.is_some() {
+                    self.cfg.tiptoi_pen = sel;
+                }
+                self.cfg.tiptoi_backup_dir = Some(self.tip.backup_dir.clone());
+                let _ = self.cfg.save();
             }
         }
 
@@ -1078,14 +1179,14 @@ impl eframe::App for OtterApp {
                 self.render_sidebar(ui, &p);
             });
 
-        // Bottom live transfer + stall diagnostic dock whenever active.
+        // One transfer dock for both stores, so switching never hides a running transfer.
         let active_ids: Vec<TaskId> = self
             .tasks
             .iter()
             .filter(|(_, t)| t.finished.is_none())
             .map(|(k, _)| *k)
             .collect();
-        if !active_ids.is_empty() {
+        if !active_ids.is_empty() || self.tip.has_active_job() {
             egui::TopBottomPanel::bottom("transfer_dock")
                 .frame(
                     egui::Frame::NONE
@@ -1094,7 +1195,10 @@ impl eframe::App for OtterApp {
                         .inner_margin(egui::Margin::symmetric(18, 12)),
                 )
                 .show(ctx, |ui| {
-                    self.render_transfer_dock(ui, &p, &active_ids);
+                    if !active_ids.is_empty() {
+                        self.render_transfer_dock(ui, &p, &active_ids);
+                    }
+                    self.tip.job_bar(ui, &p);
                 });
         }
 
@@ -1107,6 +1211,10 @@ impl eframe::App for OtterApp {
             )
             .show(ctx, |ui| {
                 self.render_top_strip(ui, &p);
+                if self.tiptoi_mode {
+                    self.tip.ui(ui, &p);
+                    return;
+                }
                 if let Some((ok, msg, at)) = &self.banner.clone()
                     && at.elapsed() < Duration::from_secs(10)
                 {
@@ -1162,10 +1270,15 @@ impl eframe::App for OtterApp {
                 0.0,
                 egui::Color32::from_rgba_unmultiplied(10, 14, 22, 190),
             );
+            let drop_text = if self.tiptoi_mode {
+                "Drop .gme titles to install onto the tiptoi pen"
+            } else {
+                "Drop .kii / .zip books or .mp3 / .wav music to copy to pen"
+            };
             painter.text(
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
-                "Drop .kii / .zip books or .mp3 / .wav music to copy to pen",
+                drop_text,
                 egui::FontId::proportional(20.0),
                 p.accent,
             );
@@ -1779,7 +1892,14 @@ impl OtterApp {
             });
         });
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
+        self.store_switch(ui, p);
+        self.connected_pens_panel(ui, p);
+        ui.add_space(10.0);
+        if self.tiptoi_mode {
+            self.tip.sidebar(ui, p);
+            return;
+        }
 
         let book_badge = self.pen.as_ref().map(|s| s.books.len().to_string());
         let cat_badge = if self.catalog.is_empty() {
@@ -2051,6 +2171,145 @@ impl OtterApp {
                 });
             });
         });
+    }
+
+    fn set_tiptoi_mode(&mut self, on: bool) {
+        if self.tiptoi_mode != on {
+            self.tiptoi_mode = on;
+            self.cfg.store = if on { "tiptoi" } else { "bookii" }.into();
+            let _ = self.cfg.save();
+        }
+    }
+
+    /// Switches between the BOOKii store (Tessloff, Kondoo) and the tiptoi store; each shows only
+    /// its own pens and books.
+    fn store_switch(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let mut next = self.tiptoi_mode;
+        ui.horizontal(|ui| {
+            let w = (ui.available_width() - 8.0) / 2.0;
+            for (is_tip, label) in [(false, "BOOKii"), (true, "tiptoi")] {
+                let sel = self.tiptoi_mode == is_tip;
+                let b = egui::Button::new(
+                    egui::RichText::new(label).strong().color(if sel { p.accent } else { p.muted }),
+                )
+                .fill(if sel { p.accent_soft } else { p.surface })
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if sel { p.accent.linear_multiply(0.6) } else { p.border },
+                ))
+                .min_size(egui::vec2(w, 30.0));
+                if ui.add(b).clicked() {
+                    next = is_tip;
+                }
+            }
+        });
+        let store_sub = if next {
+            "Store: tiptoi audio files"
+        } else {
+            "Store: Tessloff & Kondoo"
+        };
+        ui.label(egui::RichText::new(store_sub).size(11.0).color(p.muted));
+        self.set_tiptoi_mode(next);
+    }
+
+    /// Unified switcher over all connected BOOKii and tiptoi pens; picking a pen also switches
+    /// to its store so books never mix across pen families.
+    fn connected_pens_panel(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let total_pens = self.bookii_pens.len() + self.tip.pens.len();
+        if total_pens == 0 {
+            return;
+        }
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(if total_pens > 1 {
+                "CONNECTED PENS (SWITCH)"
+            } else {
+                "CONNECTED PEN"
+            })
+            .size(10.5)
+            .color(p.muted)
+            .strong(),
+        );
+        ui.add_space(3.0);
+
+        let cur_bookii = self.pen.as_ref().map(|s| s.root.clone());
+        let mut pick_bookii: Option<PathBuf> = None;
+        for b in &self.bookii_pens {
+            let sel = !self.tiptoi_mode && cur_bookii.as_ref() == Some(&b.root);
+            let resp = egui::Frame::NONE
+                .fill(if sel { p.accent_soft } else { p.surface })
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if sel { p.accent.linear_multiply(0.6) } else { p.border },
+                ))
+                .corner_radius(egui::CornerRadius::same(7))
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(&b.label)
+                                .size(12.0)
+                                .strong()
+                                .color(if sel { p.accent } else { p.text }),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            pill(ui, "BOOKii", p.muted, p.surface_alt);
+                        });
+                    });
+                })
+                .response
+                .interact(egui::Sense::click());
+            if resp.clicked() {
+                pick_bookii = Some(b.root.clone());
+            }
+            ui.add_space(3.0);
+        }
+        if let Some(root) = pick_bookii {
+            self.set_tiptoi_mode(false);
+            if cur_bookii.as_ref() != Some(&root) {
+                let _ = self.worker.cmd_tx.send(Command::ScanPen(Some(root)));
+            }
+        }
+
+        let cur_tip = self.tip.pen().map(|x| x.key());
+        let mut pick_tip: Option<String> = None;
+        for t in &self.tip.pens {
+            let k = t.key();
+            let sel = self.tiptoi_mode && cur_tip.as_deref() == Some(k.as_str());
+            let resp = egui::Frame::NONE
+                .fill(if sel { p.accent_soft } else { p.surface })
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if sel { p.accent.linear_multiply(0.6) } else { p.border },
+                ))
+                .corner_radius(egui::CornerRadius::same(7))
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(t.display_name())
+                                .size(12.0)
+                                .strong()
+                                .color(if sel { p.accent } else { p.text }),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            pill(ui, "tiptoi", p.muted, p.surface_alt);
+                        });
+                    });
+                })
+                .response
+                .interact(egui::Sense::click());
+            if resp.clicked() {
+                pick_tip = Some(k);
+            }
+            ui.add_space(3.0);
+        }
+        if let Some(k) = pick_tip {
+            self.set_tiptoi_mode(true);
+            self.tip.select_key(k);
+        }
     }
 
     fn nav_item(
@@ -3841,6 +4100,7 @@ impl OtterApp {
                         if self.has_active_tasks() {
                             self.worker.cancel_active();
                         }
+                        self.tip.cancel_active();
                         self.app_update_pending = Some(info);
                     }
                     if waiting {

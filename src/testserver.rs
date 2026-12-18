@@ -1,5 +1,6 @@
 //! A small HTTP file server for tests: HEAD and Range GETs like the publishers' servers,
 //! and on request a connection cut off partway through, as a flaky line or server would.
+//! Also included by tests/cli.rs, so it uses std only.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -44,7 +45,10 @@ impl Server {
 
     /// Serves `body` at `path`; a new body gets a new ETag, as a changed file would.
     pub fn put(&self, path: &str, body: &[u8]) {
-        let etag = format!("\"{}\"", crate::checksum::md5_hex(body));
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        body.hash(&mut h);
+        let etag = format!("\"{:x}\"", h.finish());
         self.state.lock().unwrap().files.insert(path.into(), (body.to_vec(), etag));
     }
 
