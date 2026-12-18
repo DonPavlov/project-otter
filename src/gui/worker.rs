@@ -1,3 +1,4 @@
+use crate::lang::tf;
 use crate::api::Client;
 use crate::index;
 use crate::kondoo;
@@ -452,7 +453,7 @@ impl Worker {
                                             title: "Pen sync".into(),
                                             ok: ok == total && !was_cancelled,
                                             detail: if was_cancelled {
-                                                format!("Cancelled ({ok}/{total} completed)")
+                                                tf!("Cancelled ({ok}/{total} completed)", "Abgebrochen ({ok}/{total} fertig)")
                                             } else {
                                                 format!("{ok}/{total} transfers finished safely")
                                             },
@@ -519,7 +520,7 @@ impl Worker {
                                         sync::Plan::default()
                                     } else {
                                         let id = sink.start(
-                                            format!("Preparing {} Tessloff title(s)", tess.len()),
+                                            tf!("Preparing {} Tessloff title(s)", "Bereite {} Tessloff-Titel vor", tess.len()),
                                             0,
                                             Phase::CheckingSizes,
                                             Some("bookii-medienservice.de".into()),
@@ -575,9 +576,9 @@ impl Worker {
                                             title: "Install".into(),
                                             ok: ok == total && total > 0 && !was_cancelled,
                                             detail: if was_cancelled {
-                                                format!("Cancelled ({ok}/{total} installed)")
+                                                tf!("Cancelled ({ok}/{total} installed)", "Abgebrochen ({ok}/{total} installiert)")
                                             } else {
-                                                format!("Installed {ok}/{total} book(s)")
+                                                tf!("Installed {ok}/{total} book(s)", "{ok}/{total} Buch/Bücher installiert")
                                             },
                                             rescan_pen: true,
                                         });
@@ -646,7 +647,7 @@ impl Worker {
                                     title: "Dismiss requested book".into(),
                                     ok: res.is_ok(),
                                     detail: match res {
-                                        Ok(()) => format!("Removed {mid} from TBD.TXT"),
+                                        Ok(()) => tf!("Removed {mid} from TBD.TXT", "{mid} aus TBD.TXT entfernt"),
                                         Err(e) => format!("{e:#}"),
                                     },
                                     rescan_pen: true,
@@ -671,7 +672,7 @@ impl Worker {
                                     title: "Clean junk".into(),
                                     ok: res.is_ok(),
                                     detail: match res {
-                                        Ok(n) => format!("Removed {n} junk file(s)"),
+                                        Ok(n) => tf!("Removed {n} junk file(s)", "{n} Reste entfernt"),
                                         Err(e) => format!("{e:#}"),
                                     },
                                     rescan_pen: true,
@@ -746,7 +747,7 @@ impl Worker {
                             tokio::task::spawn_blocking(move || {
                                 let _w = write_guard(&pen);
                                 let id = sink.start(
-                                    format!("Copying {} audio file(s) to pen", files.len()),
+                                    tf!("Copying {} audio file(s) to pen", "Kopiere {} Audiodatei(en) auf den Stift", files.len()),
                                     files.len() as u64,
                                     Phase::WritingToPen,
                                     None,
@@ -762,11 +763,11 @@ impl Worker {
                                 });
                                 match res {
                                     Ok(n) => {
-                                        sink.finish(id, true, format!("Added {n} track(s)"));
+                                        sink.finish(id, true, tf!("Added {n} track(s)", "{n} Titel hinzugefügt"));
                                         let _ = tx.send(WorkerMsg::ActionFinished {
                                             title: "Add music".into(),
                                             ok: true,
-                                            detail: format!("Copied {n} audio file(s) to mp3/"),
+                                            detail: tf!("Copied {n} audio file(s) to mp3/", "{n} Audiodatei(en) nach mp3/ kopiert"),
                                             rescan_pen: true,
                                         });
                                     }
@@ -816,7 +817,7 @@ impl Worker {
                             tokio::task::spawn_blocking(move || {
                                 let _w = write_guard(&pen);
                                 let id = sink.start(
-                                    format!("Importing {} local file(s) to pen", files.len()),
+                                    tf!("Importing {} local file(s) to pen", "Importiere {} Datei(en) auf den Stift", files.len()),
                                     files.len() as u64,
                                     Phase::WritingToPen,
                                     None,
@@ -831,11 +832,11 @@ impl Worker {
                                 });
                                 match res {
                                     Ok(n) => {
-                                        sink.finish(id, true, format!("Imported {n} file(s)"));
+                                        sink.finish(id, true, tf!("Imported {n} file(s)", "{n} Datei(en) importiert"));
                                         let _ = tx.send(WorkerMsg::ActionFinished {
                                             title: "Import book".into(),
                                             ok: true,
-                                            detail: format!("Imported {n} book file(s) into book/"),
+                                            detail: tf!("Imported {n} book file(s) into book/", "{n} Buchdatei(en) nach book/ importiert"),
                                             rescan_pen: true,
                                         });
                                     }
@@ -865,7 +866,7 @@ impl Worker {
                                 let _w = write_guard(&pen);
                                 let total_items = (music.len() + books.len()) as u64;
                                 let id = sink.start(
-                                    format!("Importing {total_items} dropped file(s) to pen"),
+                                    tf!("Importing {total_items} dropped file(s) to pen", "Importiere {total_items} abgelegte Datei(en) auf den Stift"),
                                     total_items,
                                     Phase::WritingToPen,
                                     None,
@@ -889,7 +890,7 @@ impl Worker {
                                         sink.finish(
                                             id,
                                             true,
-                                            format!("Imported {b} book file(s), {m} track(s)"),
+                                            tf!("Imported {b} book file(s), {m} track(s)", "{b} Buchdatei(en), {m} Musiktitel importiert"),
                                         );
                                         let _ = tx.send(WorkerMsg::ActionFinished {
                                             title: "Import files".into(),

@@ -3,6 +3,7 @@ mod theme;
 mod tiptoi;
 mod worker;
 
+use crate::lang::{t, tf};
 use crate::index;
 use crate::pen::{Book, human};
 use crate::progress::{LogLevel, Phase, ProgressEvent, TaskId};
@@ -393,6 +394,7 @@ struct OtterApp {
 
 impl OtterApp {
     fn new(cc: &eframe::CreationContext<'_>, cfg: AppConfig, initial_pen: Option<PathBuf>) -> Self {
+        crate::lang::set_german(cfg.language != "en");
         let ctx = cc.egui_ctx.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
         let tip_wake: Arc<dyn Fn() + Send + Sync> = {
@@ -489,7 +491,7 @@ impl OtterApp {
             #[cfg(feature = "ble")]
             ble_running: false,
             #[cfg(feature = "ble")]
-            ble_status: "Idle".into(),
+            ble_status: t("Idle", "Bereit").into(),
             #[cfg(feature = "ble")]
             ble_name_filter: String::new(),
             #[cfg(feature = "ble")]
@@ -641,8 +643,7 @@ impl OtterApp {
         self.confirm_delete_mid = None;
         self.banner = Some((
             true,
-            format!(
-                "Deleting {} ({}) and stopping any active transfer…",
+            tf!("Deleting {} ({}) and stopping any active transfer…", "Lösche {} ({}) und beende laufende Übertragungen…",
                 book.title(),
                 book.mid
             ),
@@ -675,7 +676,7 @@ impl OtterApp {
                         if new_root {
                             self.push_log(
                                 LogLevel::Info,
-                                format!("Pen connected at {}", root.display()),
+                                tf!("Pen connected at {}", "Stift angeschlossen unter {}", root.display()),
                             );
                             if self.cfg.auto_sync_on_connect
                                 && self.auto_synced_root.as_ref() != Some(&root)
@@ -774,7 +775,7 @@ impl OtterApp {
                         if ok { LogLevel::Info } else { LogLevel::Error },
                         format!("{title}: {detail}"),
                     );
-                    self.banner = Some((ok, format!("{title}: {detail}"), Instant::now()));
+                    self.banner = Some((ok, format!("{}: {detail}", task_title(&title)), Instant::now()));
                     if rescan_pen {
                         let _ = self
                             .worker
@@ -803,22 +804,21 @@ impl OtterApp {
                 WorkerMsg::AppUpdateChecked(res) => match res {
                     Ok(info) => {
                         if info.is_newer {
-                            self.app_update_status = Some(format!(
-                                "Update v{} available (current v{})",
+                            self.app_update_status = Some(tf!("Update v{} available (current v{})", "Update v{} verfügbar (installiert v{})",
                                 info.latest, info.current
                             ));
                             self.push_log(
                                 LogLevel::Info,
-                                format!("App update v{} available", info.latest),
+                                tf!("App update v{} available", "App-Update v{} verfügbar", info.latest),
                             );
                         } else {
                             self.app_update_status =
-                                Some(format!("Up to date (v{})", info.current));
+                                Some(tf!("Up to date (v{})", "Aktuell (v{})", info.current));
                         }
                         self.app_update = Some(info);
                     }
                     Err(e) => {
-                        self.app_update_status = Some(format!("Check failed: {e}"));
+                        self.app_update_status = Some(tf!("Check failed: {e}", "Prüfung fehlgeschlagen: {e}"));
                         self.push_log(LogLevel::Warn, format!("App update check failed: {e}"));
                     }
                 },
@@ -836,7 +836,7 @@ impl OtterApp {
                     }
                     Err(e) => {
                         self.banner =
-                            Some((false, format!("App update failed: {e}"), Instant::now()));
+                            Some((false, tf!("App update failed: {e}", "App-Update fehlgeschlagen: {e}"), Instant::now()));
                     }
                 },
                 WorkerMsg::Progress(ev) => self.handle_progress(ev),
@@ -844,7 +844,7 @@ impl OtterApp {
                 WorkerMsg::Ble(ev) => match ev {
                     crate::ble::BleEvent::Status(s) => self.ble_status = s,
                     crate::ble::BleEvent::Connected(n) => {
-                        self.ble_status = format!("Connected to {n}");
+                        self.ble_status = tf!("Connected to {n}", "Verbunden mit {n}");
                         self.push_log(LogLevel::Info, format!("BLE connected: {n}"));
                     }
                     crate::ble::BleEvent::Disconnected => {
@@ -865,10 +865,10 @@ impl OtterApp {
                     crate::ble::BleEvent::BookMid(m) => {
                         let lbl = self.resolve_mid_label(&m);
                         self.ble_events
-                            .push_front((format!("Tapped {lbl}"), None, false));
+                            .push_front((tf!("Tapped {lbl}", "Angetippt: {lbl}"), None, false));
                     }
                     crate::ble::BleEvent::Error(e) => {
-                        self.ble_status = format!("Error: {e}");
+                        self.ble_status = tf!("Error: {e}", "Fehler: {e}");
                         self.push_log(LogLevel::Error, format!("BLE: {e}"));
                     }
                 },
@@ -1222,7 +1222,7 @@ impl eframe::App for OtterApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.small_button("Dismiss").clicked() {
+                                        if ui.small_button(t("Dismiss", "Ausblenden")).clicked() {
                                             self.banner = None;
                                         }
                                     },
@@ -1313,8 +1313,7 @@ impl OtterApp {
                 if let Some(d) = &dir {
                     self.push_log(
                         LogLevel::Warn,
-                        format!(
-                            "Problem report saved to {} (warning sign, top right, to send it)",
+                        tf!("Problem report saved to {} (warning sign, top right, to send it)", "Problembericht gespeichert unter {} (zum Senden: Warnzeichen oben rechts)",
                             d.display()
                         ),
                     );
@@ -1353,12 +1352,12 @@ impl OtterApp {
                 }
                 self.push_log(
                     LogLevel::Info,
-                    format!("Error report sent to the developer (ID {})", &id[..8.min(id.len())]),
+                    tf!("Error report sent to the developer (ID {})", "Fehlerbericht an den Entwickler gesendet (ID {})", &id[..8.min(id.len())]),
                 );
-                self.report.status = Some((true, format!("Sent. Report ID: {id}")));
+                self.report.status = Some((true, tf!("Sent. Report ID: {id}", "Gesendet. Bericht-ID: {id}")));
             }
             None if manual => {
-                self.report.status = Some((false, "Not sent: error reporting is turned off in this build.".into()));
+                self.report.status = Some((false, t("Not sent: error reporting is turned off in this build.", "Nicht gesendet: Fehlerberichte sind in dieser Version abgeschaltet.").into()));
             }
             None => {}
         }
@@ -1614,13 +1613,13 @@ impl OtterApp {
         if self.report.pending.is_none() || self.cfg.error_reports.is_some() {
             return;
         }
-        egui::Window::new("Send error reports?")
+        egui::Window::new(t("Send error reports?", "Fehlerberichte senden?"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .default_width(460.0)
             .show(ctx, |ui| {
-                ui.label("Something went wrong. Should Otter send error reports to the developer automatically, now and in future?");
+                ui.label(t("Something went wrong. Should Otter send error reports to the developer automatically, now and in future?", "Etwas ist schiefgegangen. Soll Otter Fehlerberichte jetzt und künftig automatisch an den Entwickler senden?"));
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
@@ -1634,14 +1633,14 @@ impl OtterApp {
                 );
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if ui.add(primary_button(p, "Yes, send reports")).clicked() {
+                    if ui.add(primary_button(p, t("Yes, send reports", "Ja, Berichte senden"))).clicked() {
                         self.set_error_reports(true);
                         if let Some(r) = self.report.pending.take() {
                             self.send_report(r);
                             self.report.thanks = Some(Instant::now());
                         }
                     }
-                    if ui.button("No, thanks").clicked() {
+                    if ui.button(t("No, thanks", "Nein, danke")).clicked() {
                         self.set_error_reports(false);
                         self.report.pending = None;
                     }
@@ -1683,14 +1682,14 @@ impl OtterApp {
                 ui.vertical_centered(|ui| {
                     ui.add(egui::Image::new((tex_id, egui::vec2(160.0, 160.0))).corner_radius(16.0));
                     ui.add_space(10.0);
-                    ui.label(egui::RichText::new("Thank you for your report!").size(18.0).strong());
+                    ui.label(egui::RichText::new(t("Thank you for your report!", "Danke für deinen Bericht!")).size(18.0).strong());
                     ui.label(
-                        egui::RichText::new("It helps make Otter better.")
+                        egui::RichText::new(t("It helps make Otter better.", "Er hilft, Otter besser zu machen."))
                             .size(12.0)
                             .color(p.muted),
                     );
                     ui.add_space(8.0);
-                    if ui.button("Close").clicked() {
+                    if ui.button(t("Close", "Schließen")).clicked() {
                         close = true;
                     }
                 });
@@ -1708,17 +1707,17 @@ impl OtterApp {
             return;
         }
         let mut open = true;
-        egui::Window::new("Report a problem")
+        egui::Window::new(t("Report a problem", "Problem melden"))
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
             .default_size([640.0, 560.0])
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label("Title");
+                ui.label(t("Title", "Titel"));
                 ui.add(egui::TextEdit::singleline(&mut self.report.title).desired_width(f32::INFINITY));
                 ui.add_space(4.0);
-                ui.label("What happened? (optional)");
+                ui.label(t("What happened? (optional)", "Was ist passiert? (optional)"));
                 if ui
                     .add(
                         egui::TextEdit::multiline(&mut self.report.note)
@@ -1749,10 +1748,10 @@ impl OtterApp {
                 ui.horizontal(|ui| {
                     if let Some(tex) = &self.report.shot_tex {
                         ui.add(egui::Image::new((tex.id(), tex.size_vec2())).corner_radius(6.0))
-                            .on_hover_text("screenshot.png: the Otter window when you opened this report");
+                            .on_hover_text(t("screenshot.png: the Otter window when you opened this report", "screenshot.png: das Otter-Fenster beim Öffnen dieses Berichts"));
                     }
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("Attached").strong());
+                        ui.label(egui::RichText::new(t("Attached", "Angehängt")).strong());
                         ui.label(if self.report.screenshot.is_some() {
                             "✔ screenshot.png"
                         } else {
@@ -1761,7 +1760,7 @@ impl OtterApp {
                         ui.label("✔ otter.log (debug log)");
                         ui.label("✔ report.md (below)");
                         ui.label(
-                            egui::RichText::new("Home folder and user name are removed.")
+                            egui::RichText::new(t("Home folder and user name are removed.", "Persönlicher Ordner und Benutzername werden entfernt."))
                                 .size(11.5)
                                 .color(p.muted),
                         );
@@ -1777,7 +1776,7 @@ impl OtterApp {
                 ui.add_space(6.0);
                 let mut auto = self.cfg.error_reports == Some(true);
                 if ui
-                    .checkbox(&mut auto, "Send error reports automatically when something fails")
+                    .checkbox(&mut auto, t("Send error reports automatically when something fails", "Fehlerberichte bei Problemen automatisch senden"))
                     .changed()
                 {
                     self.set_error_reports(auto);
@@ -1798,8 +1797,8 @@ impl OtterApp {
                         self.report.title.clone()
                     };
                     if ui
-                        .add(primary_button(p, "Send report"))
-                        .on_hover_text("Sends this report with its attachments to the developer (Sentry, EU)")
+                        .add(primary_button(p, t("Send report", "Bericht senden")))
+                        .on_hover_text(t("Sends this report with its attachments to the developer (Sentry, EU)", "Sendet diesen Bericht mit Anhängen an den Entwickler (Sentry, EU)"))
                         .clicked()
                     {
                         self.report.saved_dir = crate::report::save(&body, self.report.screenshot.as_deref()).ok();
@@ -1811,20 +1810,20 @@ impl OtterApp {
                             manual: true,
                         });
                     }
-                    if ui.button("Save & open folder").clicked() {
+                    if ui.button(t("Save & open folder", "Speichern & Ordner öffnen")).clicked() {
                         match crate::report::save(&body, self.report.screenshot.as_deref()) {
                             Ok(d) => {
                                 crate::report::open(&d.display().to_string());
-                                self.report.status = Some((true, format!("Saved to {}", d.display())));
+                                self.report.status = Some((true, tf!("Saved to {}", "Gespeichert unter {}", d.display())));
                                 self.report.saved_dir = Some(d);
                             }
                             Err(e) => self.report.status = Some((false, format!("{e:#}"))),
                         }
                     }
-                    if ui.button("Copy").clicked() {
+                    if ui.button(t("Copy", "Kopieren")).clicked() {
                         ui.ctx().copy_text(format!("# {}\n\n{body}", self.report.title));
                     }
-                    if ui.button("Clear errors").on_hover_text("Reset the warning sign without reporting").clicked() {
+                    if ui.button(t("Clear errors", "Fehler zurücksetzen")).on_hover_text(t("Reset the warning sign without reporting", "Warnzeichen zurücksetzen, ohne zu melden")).clicked() {
                         self.report.unreported.clear();
                     }
                 });
@@ -1866,10 +1865,10 @@ impl OtterApp {
                 );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let lbl = if self.dark_mode { "Light" } else { "Dark" };
+                let lbl = if self.dark_mode { t("Light", "Hell") } else { t("Dark", "Dunkel") };
                 if ui
                     .small_button(lbl)
-                    .on_hover_text("Toggle Dark / Light theme")
+                    .on_hover_text(t("Toggle Dark / Light theme", "Zwischen hell und dunkel wechseln"))
                     .clicked()
                 {
                     self.dark_mode = !self.dark_mode;
@@ -1919,12 +1918,12 @@ impl OtterApp {
             .filter(|u| u.is_newer)
             .map(|u| format!("v{}", u.latest));
 
-        self.nav_item(ui, p, Tab::OnPen, "On Pen", book_badge.as_deref(), false);
+        self.nav_item(ui, p, Tab::OnPen, t("On Pen", "Auf dem Stift"), book_badge.as_deref(), false);
         self.nav_item(
             ui,
             p,
             Tab::Catalog,
-            "All Catalogs",
+            t("All Catalogs", "Alle Kataloge"),
             cat_badge.as_deref(),
             false,
         );
@@ -1976,7 +1975,7 @@ impl OtterApp {
             ui,
             p,
             Tab::Transfers,
-            "Transfers",
+            t("Transfers", "Übertragungen"),
             transfer_badge.as_deref(),
             active_n > 0 || pending_n > 0,
         );
@@ -1984,7 +1983,7 @@ impl OtterApp {
             ui,
             p,
             Tab::Music,
-            "Music & Audio",
+            t("Music & Audio", "Musik & Audio"),
             audio_badge.as_deref(),
             false,
         );
@@ -1992,7 +1991,7 @@ impl OtterApp {
             ui,
             p,
             Tab::Device,
-            "Device & Updates",
+            t("Device & Updates", "Gerät & Updates"),
             upd_badge.as_deref(),
             upd_badge.is_some(),
         );
@@ -2004,14 +2003,14 @@ impl OtterApp {
                     ui.set_width(ui.available_width());
                     if let Some(pen) = &self.pen.clone() {
                         ui.horizontal(|ui| {
-                            pill(ui, "CONNECTED", p.success, p.success_soft);
+                            pill(ui, t("CONNECTED", "VERBUNDEN"), p.success, p.success_soft);
                             if crate::pen::Pen::writing() {
-                                pill(ui, "Writing, don't unplug", p.danger, p.danger_soft);
+                                pill(ui, t("Writing, don't unplug", "Schreibt – nicht abziehen"), p.danger, p.danger_soft);
                             } else if crate::pen::Pen::mounted_read_only(&pen.root) == Some(true) {
-                                pill(ui, "Safe to unplug", p.success, p.success_soft);
+                                pill(ui, t("Safe to unplug", "Kann abgezogen werden"), p.success, p.success_soft);
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Rescan").clicked() {
+                                if ui.small_button(t("Rescan", "Neu suchen")).clicked() {
                                     let _ = self.worker.cmd_tx.send(Command::ScanPen(self.pen_override.clone()));
                                 }
                             });
@@ -2036,7 +2035,7 @@ impl OtterApp {
                                     .fill(if frac > 0.9 { p.warn } else { p.accent }),
                             );
                             ui.label(
-                                egui::RichText::new(format!("{} free of {}", human(free), human(total)))
+                                egui::RichText::new(tf!("{} free of {}", "{} frei von {}", human(free), human(total)))
                                     .size(11.0)
                                     .color(p.muted),
                             );
@@ -2092,7 +2091,7 @@ impl OtterApp {
                             ui.add_space(4.0);
                         }
                         let btn_label = if pending_n > 0 {
-                            format!("Review {pending_n} Pending")
+                            tf!("Review {pending_n} Pending", "{pending_n} offene ansehen")
                         } else if self.plan_loading {
                             "Checking updates...".into()
                         } else {
@@ -2116,11 +2115,11 @@ impl OtterApp {
                             }
                         }
                     } else {
-                        pill(ui, "NO PEN", p.warn, p.warn_soft);
+                        pill(ui, t("NO PEN", "KEIN STIFT"), p.warn, p.warn_soft);
                         ui.add_space(4.0);
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new("Plug in your pen via USB or choose a mount folder.")
+                                egui::RichText::new(t("Plug in your pen via USB or choose a mount folder.", "Stift per USB anschließen oder Ordner wählen."))
                                     .size(11.5)
                                     .color(p.muted),
                             )
@@ -2131,8 +2130,8 @@ impl OtterApp {
                         }
                         ui.add_space(6.0);
                         if ui
-                            .add(primary_button(p, "Search again").min_size(egui::vec2(ui.available_width(), 28.0)))
-                            .on_hover_text("Look for the pen again and retry mounting it. Replugging is also picked up automatically.")
+                            .add(primary_button(p, t("Search again", "Erneut suchen")).min_size(egui::vec2(ui.available_width(), 28.0)))
+                            .on_hover_text(t("Look for the pen again and retry mounting it. Replugging is also picked up automatically.", "Stift erneut suchen und einhängen. Neu einstecken wird auch von selbst erkannt."))
                             .clicked()
                         {
                             self.pen_override = None;
@@ -2142,13 +2141,13 @@ impl OtterApp {
                     }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        if ui.small_button("Folder...").clicked()
+                        if ui.small_button(t("Folder...", "Ordner…")).clicked()
                             && let Some(dir) = rfd::FileDialog::new().pick_folder()
                         {
                             self.pen_override = Some(dir.clone());
                             let _ = self.worker.cmd_tx.send(Command::ScanPen(Some(dir)));
                         }
-                        if self.pen_override.is_some() && ui.small_button("Auto").clicked() {
+                        if self.pen_override.is_some() && ui.small_button(t("Auto", "Automatisch")).clicked() {
                             self.pen_override = None;
                             let _ = self.worker.cmd_tx.send(Command::ScanPen(None));
                         }
@@ -2189,9 +2188,9 @@ impl OtterApp {
             }
         });
         let store_sub = if next {
-            "Store: tiptoi audio files"
+            t("Store: tiptoi audio files", "Bereich: tiptoi-Audiodateien")
         } else {
-            "Store: Tessloff & Kondoo"
+            t("Store: Tessloff & Kondoo", "Bereich: Tessloff & Kondoo")
         };
         ui.label(egui::RichText::new(store_sub).size(11.0).color(p.muted));
         self.set_tiptoi_mode(next);
@@ -2207,9 +2206,9 @@ impl OtterApp {
         ui.add_space(8.0);
         ui.label(
             egui::RichText::new(if total_pens > 1 {
-                "CONNECTED PENS (SWITCH)"
+                t("CONNECTED PENS (SWITCH)", "ANGESCHLOSSENE STIFTE (WECHSELN)")
             } else {
-                "CONNECTED PEN"
+                t("CONNECTED PEN", "ANGESCHLOSSENER STIFT")
             })
             .size(10.5)
             .color(p.muted)
@@ -2387,7 +2386,7 @@ impl OtterApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .button(egui::RichText::new("Cancel All").color(p.danger))
+                    .button(egui::RichText::new(t("Cancel All", "Alle abbrechen")).color(p.danger))
                     .clicked()
                 {
                     self.worker.cancel_active();
@@ -2440,7 +2439,7 @@ impl OtterApp {
             ui.centered_and_justified(|ui| {
                 card_frame(p).show(ui, |ui| {
                     ui.vertical_centered(|ui| {
-                        ui.label(egui::RichText::new("No Pen Connected").size(20.0).strong());
+                        ui.label(egui::RichText::new(t("No Pen Connected", "Kein Stift angeschlossen")).size(20.0).strong());
                         ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new(
@@ -2450,7 +2449,7 @@ impl OtterApp {
                         );
                         ui.add_space(12.0);
                         if ui
-                            .add(primary_button(p, "Browse Unified Catalog"))
+                            .add(primary_button(p, t("Browse Unified Catalog", "Katalog ansehen")))
                             .clicked()
                         {
                             self.tab = Tab::Catalog;
@@ -2463,7 +2462,7 @@ impl OtterApp {
 
         // Header bar.
         ui.horizontal(|ui| {
-            ui.heading(egui::RichText::new("On Pen").size(22.0).strong());
+            ui.heading(egui::RichText::new(t("On Pen", "Auf dem Stift")).size(22.0).strong());
             ui.label(
                 egui::RichText::new(format!(
                     "{} books · {}",
@@ -2476,7 +2475,7 @@ impl OtterApp {
                 if ui
                     .add_enabled(
                         !self.has_active_tasks(),
-                        egui::Button::new("Import .kii / .zip..."),
+                        egui::Button::new(t("Import .kii / .zip...", ".kii / .zip importieren…")),
                     )
                     .clicked()
                     && let Some(files) = rfd::FileDialog::new()
@@ -2494,7 +2493,7 @@ impl OtterApp {
                         .add_enabled(
                             !self.has_active_tasks(),
                             egui::Button::new(
-                                egui::RichText::new(format!("Clean {} junk", pen.junk.len()))
+                                egui::RichText::new(tf!("Clean {} junk", "{} Reste entfernen", pen.junk.len()))
                                     .color(p.warn),
                             ),
                         )
@@ -2505,13 +2504,13 @@ impl OtterApp {
                     });
                 }
                 if ui
-                    .button(if self.grid_view { "List" } else { "Grid" })
+                    .button(if self.grid_view { t("List", "Liste") } else { t("Grid", "Kacheln") })
                     .clicked()
                 {
                     self.grid_view = !self.grid_view;
                 }
                 if ui
-                    .add_enabled(!self.plan_loading, egui::Button::new("Check Updates"))
+                    .add_enabled(!self.plan_loading, egui::Button::new(t("Check Updates", "Updates suchen")))
                     .clicked()
                 {
                     self.trigger_check_updates(false);
@@ -2530,8 +2529,7 @@ impl OtterApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(format!(
-                                "Missing book(s) tapped with your pen ({}):",
+                            egui::RichText::new(tf!("Missing book(s) tapped with your pen ({}):", "Mit dem Stift angetippte, fehlende Bücher ({}):",
                                 pen.tbd.len()
                             ))
                             .color(p.accent)
@@ -2541,7 +2539,7 @@ impl OtterApp {
                             if ui
                                 .add_enabled(
                                     !self.has_active_tasks(),
-                                    primary_button(p, "Download All"),
+                                    primary_button(p, t("Download All", "Alle laden")),
                                 )
                                 .clicked()
                             {
@@ -2566,7 +2564,7 @@ impl OtterApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui
-                                        .small_button("Dismiss")
+                                        .small_button(t("Dismiss", "Ausblenden"))
                                         .on_hover_text(
                                             "Remove from pen TBD.TXT without downloading",
                                         )
@@ -2577,7 +2575,7 @@ impl OtterApp {
                                     if ui
                                         .add_enabled(
                                             !self.has_active_tasks(),
-                                            egui::Button::new("Download").small(),
+                                            egui::Button::new(t("Download", "Laden")).small(),
                                         )
                                         .clicked()
                                     {
@@ -2630,13 +2628,14 @@ impl OtterApp {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.pen_query)
-                    .hint_text("Search books on pen by title, MID, publisher...")
+                    .hint_text(t("Search books on pen by title, MID, publisher...", "Bücher auf dem Stift suchen (Titel, MID, Verlag)…"))
                     .desired_width(320.0),
             );
-            for t in ["All", "Buch", "Spiel", "Lernmaterial", "Archiv"] {
-                let sel = self.pen_type_filter == t;
-                if ui.selectable_label(sel, t).clicked() {
-                    self.pen_type_filter = t.into();
+            for kind in ["All", "Buch", "Spiel", "Lernmaterial", "Archiv"] {
+                let sel = self.pen_type_filter == kind;
+                let shown = if kind == "All" { t("All", "Alle") } else { kind };
+                if ui.selectable_label(sel, shown).clicked() {
+                    self.pen_type_filter = kind.into();
                 }
             }
         });
@@ -2721,9 +2720,9 @@ impl OtterApp {
                 pill(ui, &human(len), p.muted, p.surface_alt);
             }
             if has_update {
-                pill(ui, "Update", p.warn, p.warn_soft);
+                pill(ui, t("Update", "Aktualisieren"), p.warn, p.warn_soft);
             } else if b.kii_len.is_none() || !b.has_png || !b.has_txt {
-                pill(ui, "Missing files", p.warn, p.warn_soft);
+                pill(ui, t("Missing files", "Dateien fehlen"), p.warn, p.warn_soft);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 confirmed = delete_buttons(ui, p, confirm, &b.mid);
@@ -2762,7 +2761,7 @@ impl OtterApp {
                     ui.label(egui::RichText::new(human(len)).monospace().color(p.muted));
                 }
                 if has_update {
-                    pill(ui, "Update available", p.warn, p.warn_soft);
+                    pill(ui, t("Update available", "Update verfügbar"), p.warn, p.warn_soft);
                 }
             },
         );
@@ -2774,14 +2773,14 @@ impl OtterApp {
         let tess_total = self.catalog.iter().filter(|e| e.tessloff.is_some()).count();
 
         ui.horizontal(|ui| {
-            ui.heading(egui::RichText::new("Catalogs").size(22.0).strong());
-            ui.label(egui::RichText::new("Enable or combine book catalogs below").color(p.muted));
+            ui.heading(egui::RichText::new(t("Catalogs", "Kataloge")).size(22.0).strong());
+            ui.label(egui::RichText::new(t("Enable or combine book catalogs below", "Kataloge unten ein- oder zusammenschalten")).color(p.muted));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(if self.grid_view { "List" } else { "Grid" }).clicked() {
+                if ui.button(if self.grid_view { t("List", "Liste") } else { t("Grid", "Kacheln") }).clicked() {
                     self.grid_view = !self.grid_view;
                 }
                 if ui
-                    .add_enabled(!self.catalog_loading, egui::Button::new("Refresh Catalog"))
+                    .add_enabled(!self.catalog_loading, egui::Button::new(t("Refresh Catalog", "Katalog neu laden")))
                     .clicked()
                 {
                     self.catalog_loading = true;
@@ -2792,7 +2791,7 @@ impl OtterApp {
                 }
                 let can_install = self.pen.is_some() && !self.has_active_tasks();
                 if ui
-                    .add_enabled(can_install, primary_button(p, "Install All Kondoo"))
+                    .add_enabled(can_install, primary_button(p, t("Install All Kondoo", "Alle Kondoo installieren")))
                     .clicked()
                     && let Some(pen) = &self.pen
                 {
@@ -2822,7 +2821,7 @@ impl OtterApp {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        egui::RichText::new("Active catalogs:")
+                        egui::RichText::new(t("Active catalogs:", "Aktive Kataloge:"))
                             .strong()
                             .color(p.muted),
                     );
@@ -2847,17 +2846,17 @@ impl OtterApp {
                         .strong(),
                     );
                     ui.separator();
-                    if ui.small_button("Only Kondoo").clicked() {
+                    if ui.small_button(t("Only Kondoo", "Nur Kondoo")).clicked() {
                         self.cat_show_kondoo = true;
                         self.cat_show_tessloff = false;
                         self.cat_publisher = "All".into();
                     }
-                    if ui.small_button("Only Tessloff").clicked() {
+                    if ui.small_button(t("Only Tessloff", "Nur Tessloff")).clicked() {
                         self.cat_show_kondoo = false;
                         self.cat_show_tessloff = true;
                         self.cat_publisher = "All".into();
                     }
-                    if ui.small_button("Both").clicked() {
+                    if ui.small_button(t("Both", "Beide")).clicked() {
                         self.cat_show_kondoo = true;
                         self.cat_show_tessloff = true;
                         self.cat_publisher = "All".into();
@@ -2876,11 +2875,11 @@ impl OtterApp {
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.catalog_query)
-                    .hint_text("Search title, MID, publisher, ISBN...")
+                    .hint_text(t("Search title, MID, publisher, ISBN...", "Titel, MID, Verlag, ISBN suchen…"))
                     .desired_width(300.0),
             );
             egui::ComboBox::from_id_salt("publisher_filter")
-                .selected_text(format!("Publisher: {}", self.cat_publisher))
+                .selected_text(if self.cat_publisher == "All" { t("Publisher: All", "Verlag: alle").to_string() } else { tf!("Publisher: {}", "Verlag: {}", self.cat_publisher) })
                 .width(230.0)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.cat_publisher, "All".into(), "All publishers");
@@ -2893,9 +2892,9 @@ impl OtterApp {
                     }
                 });
             for (f, label) in [
-                (PenPresenceFilter::All, "All"),
-                (PenPresenceFilter::NotOnPen, "Not on Pen"),
-                (PenPresenceFilter::OnPen, "On Pen"),
+                (PenPresenceFilter::All, t("All", "Alle")),
+                (PenPresenceFilter::NotOnPen, t("Not on Pen", "Nicht auf dem Stift")),
+                (PenPresenceFilter::OnPen, t("On Pen", "Auf dem Stift")),
             ] {
                 if ui.selectable_label(self.cat_presence == f, label).clicked() {
                     self.cat_presence = f;
@@ -2907,7 +2906,7 @@ impl OtterApp {
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Loading Tessloff + Kondoo catalogs...");
+                ui.label(t("Loading Tessloff + Kondoo catalogs...", "Lade Tessloff- und Kondoo-Katalog…"));
             });
             return;
         }
@@ -2942,7 +2941,7 @@ impl OtterApp {
 
         ui.add_space(6.0);
         ui.label(
-            egui::RichText::new(format!("{} matching title(s)", filtered.len()))
+            egui::RichText::new(tf!("{} matching title(s)", "{} passende Titel", filtered.len()))
                 .size(11.5)
                 .color(p.muted),
         );
@@ -2961,7 +2960,7 @@ impl OtterApp {
             let installed = on_pen.contains(&e.mid);
             let pills = |ui: &mut egui::Ui| {
                 if installed {
-                    pill(ui, "On Pen", p.success, p.success_soft);
+                    pill(ui, t("On Pen", "Auf dem Stift"), p.success, p.success_soft);
                 }
                 if let Some((_, v)) = &e.tessloff {
                     pill(ui, &format!("Tessloff v{v}"), p.accent, p.accent_soft);
@@ -2972,7 +2971,7 @@ impl OtterApp {
             };
             let mut buttons = |ui: &mut egui::Ui| {
                 let Some(root) = &pen_root else {
-                    ui.label(egui::RichText::new("Connect pen").size(11.0).color(p.muted));
+                    ui.label(egui::RichText::new(t("Connect pen", "Stift anschließen")).size(11.0).color(p.muted));
                     return;
                 };
                 let label = if installed { "Reinstall" } else { "Install" };
@@ -2982,7 +2981,7 @@ impl OtterApp {
                 if e.tessloff.is_some()
                     && e.kondoo.is_some()
                     && !prefer_kondoo_default
-                    && ui.add_enabled(!busy, egui::Button::new("via Kondoo")).clicked()
+                    && ui.add_enabled(!busy, egui::Button::new(t("via Kondoo", "über Kondoo"))).clicked()
                 {
                     install = Some((root.clone(), e.clone(), Some(true)));
                 }
@@ -3024,14 +3023,14 @@ impl OtterApp {
     fn render_transfers(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.horizontal(|ui| {
             ui.heading(
-                egui::RichText::new("Transfers & Live Diagnostics")
+                egui::RichText::new(t("Transfers & Live Diagnostics", "Übertragungen & Live-Diagnose"))
                     .size(22.0)
                     .strong(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.has_active_tasks()
                     && ui
-                        .button(egui::RichText::new("Cancel Active").color(p.danger))
+                        .button(egui::RichText::new(t("Cancel Active", "Laufende abbrechen")).color(p.danger))
                         .clicked()
                 {
                     self.worker.cancel_active();
@@ -3039,7 +3038,7 @@ impl OtterApp {
                 if ui
                     .add_enabled(
                         self.pen.is_some() && !self.plan_loading,
-                        egui::Button::new("Re-check Updates"),
+                        egui::Button::new(t("Re-check Updates", "Updates erneut prüfen")),
                     )
                     .clicked()
                 {
@@ -3054,7 +3053,7 @@ impl OtterApp {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Pending Pen Updates & Missing Books")
+                        egui::RichText::new(t("Pending Pen Updates & Missing Books", "Offene Updates & fehlende Bücher"))
                             .size(15.0)
                             .strong(),
                     );
@@ -3064,7 +3063,7 @@ impl OtterApp {
                             && ui
                                 .add_enabled(
                                     !self.has_active_tasks(),
-                                    primary_button(p, &format!("Download All ({jobs})")),
+                                    primary_button(p, &tf!("Download All ({jobs})", "Alle laden ({jobs})")),
                                 )
                                 .clicked()
                         {
@@ -3085,7 +3084,7 @@ impl OtterApp {
                 } else if let Some(plan) = self.plan.clone() {
                     if plan.total_jobs() == 0 {
                         ui.label(
-                            egui::RichText::new("Everything on the pen is up to date.")
+                            egui::RichText::new(t("Everything on the pen is up to date.", "Alles auf dem Stift ist aktuell."))
                                 .color(p.success),
                         );
                     } else {
@@ -3111,7 +3110,7 @@ impl OtterApp {
                                         .color(p.muted),
                                 );
                                 ui.label(egui::RichText::new(&j.reason).color(p.muted));
-                                if ui.small_button("Skip").clicked() {
+                                if ui.small_button(t("Skip", "Überspringen")).clicked() {
                                     skip_tess = Some(idx);
                                     if j.reason.contains("TBD.TXT") {
                                         dismiss_tbd_mid = j.tbd_mid.clone();
@@ -3132,7 +3131,7 @@ impl OtterApp {
                                         .color(p.muted),
                                 );
                                 ui.label(egui::RichText::new(why).color(p.muted));
-                                if ui.small_button("Skip").clicked() {
+                                if ui.small_button(t("Skip", "Überspringen")).clicked() {
                                     skip_kondoo = Some(idx);
                                     if why.contains("TBD.TXT") {
                                         dismiss_tbd_mid = Some(it.mid.clone());
@@ -3169,7 +3168,7 @@ impl OtterApp {
                     }
                 } else {
                     ui.label(
-                        egui::RichText::new("Connect a pen and click Re-check Updates.")
+                        egui::RichText::new(t("Connect a pen and click Re-check Updates.", "Stift anschließen und „Updates erneut prüfen“ klicken."))
                             .color(p.muted),
                     );
                 }
@@ -3180,16 +3179,16 @@ impl OtterApp {
             card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Transfer Queue").size(15.0).strong());
+                    ui.label(egui::RichText::new(t("Transfer Queue", "Warteschlange")).size(15.0).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Clear Finished").clicked() {
+                        if ui.small_button(t("Clear Finished", "Fertige entfernen")).clicked() {
                             self.tasks.retain(|_, t| t.finished.is_none());
                         }
                     });
                 });
                 ui.add_space(6.0);
                 if self.tasks.is_empty() {
-                    ui.label(egui::RichText::new("No transfers yet.").color(p.muted));
+                    ui.label(egui::RichText::new(t("No transfers yet.", "Noch keine Übertragungen.")).color(p.muted));
                 } else {
                     for t in self.tasks.values().rev() {
                         egui::Frame::NONE
@@ -3213,7 +3212,7 @@ impl OtterApp {
                                     if let Some(d) = t.stalled_for() {
                                         pill(
                                             ui,
-                                            &format!("waiting for the pen… {}s", d.as_secs()),
+                                            &tf!("waiting for the pen… {}s", "warte auf den Stift… {}s", d.as_secs()),
                                             p.warn,
                                             p.warn_soft,
                                         );
@@ -3223,7 +3222,7 @@ impl OtterApp {
                                         |ui| {
                                             if let Some(eta) = t.eta_secs() {
                                                 ui.label(
-                                                    egui::RichText::new(format!("ETA {eta}s"))
+                                                    egui::RichText::new(tf!("ETA {eta}s", "noch {eta} s"))
                                                         .monospace()
                                                         .color(p.muted),
                                                 );
@@ -3302,9 +3301,9 @@ impl OtterApp {
             card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Activity Log").size(15.0).strong());
+                    ui.label(egui::RichText::new(t("Activity Log", "Protokoll")).size(15.0).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Copy").clicked() {
+                        if ui.small_button(t("Copy", "Kopieren")).clicked() {
                             let all = self
                                 .logs
                                 .iter()
@@ -3313,7 +3312,7 @@ impl OtterApp {
                                 .join("\n");
                             ui.ctx().copy_text(all);
                         }
-                        if ui.small_button("Clear").clicked() {
+                        if ui.small_button(t("Clear", "Leeren")).clicked() {
                             self.logs.clear();
                         }
                     });
@@ -3342,14 +3341,14 @@ impl OtterApp {
     fn render_music(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let Some(pen) = self.pen.clone() else {
             ui.label(
-                egui::RichText::new("Connect a pen to manage music and recordings.").color(p.muted),
+                egui::RichText::new(t("Connect a pen to manage music and recordings.", "Stift anschließen, um Musik und Aufnahmen zu verwalten.")).color(p.muted),
             );
             return;
         };
 
         ui.horizontal(|ui| {
             ui.heading(
-                egui::RichText::new("Music & Recordings")
+                egui::RichText::new(t("Music & Recordings", "Musik & Aufnahmen"))
                     .size(22.0)
                     .strong(),
             );
@@ -3357,7 +3356,7 @@ impl OtterApp {
                 if ui
                     .add_enabled(
                         !self.has_active_tasks(),
-                        primary_button(p, "Add MP3 / WAV..."),
+                        primary_button(p, t("Add MP3 / WAV...", "MP3 / WAV hinzufügen…")),
                     )
                     .clicked()
                     && let Some(files) = rfd::FileDialog::new()
@@ -3372,7 +3371,7 @@ impl OtterApp {
                 }
             });
         });
-        ui.label(egui::RichText::new("Tip: Drag & drop .mp3 or .wav files anywhere onto the window to copy them to mp3/.").size(12.0).color(p.muted));
+        ui.label(egui::RichText::new(t("Tip: Drag & drop .mp3 or .wav files anywhere onto the window to copy them to mp3/.", "Tipp: .mp3- oder .wav-Dateien einfach ins Fenster ziehen, sie werden nach mp3/ kopiert.")).size(12.0).color(p.muted));
         ui.add_space(10.0);
 
         if let Some(track) = self.confirm_delete_music.clone() {
@@ -3384,20 +3383,19 @@ impl OtterApp {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(format!(
-                                "Delete {} from pen?",
+                            egui::RichText::new(tf!("Delete {} from pen?", "{} vom Stift löschen?",
                                 track.file_name().unwrap_or_default().to_string_lossy()
                             ))
                             .color(p.danger)
                             .strong(),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Cancel").clicked() {
+                            if ui.button(t("Cancel", "Abbrechen")).clicked() {
                                 self.confirm_delete_music = None;
                             }
                             if ui
                                 .button(
-                                    egui::RichText::new("Confirm Delete")
+                                    egui::RichText::new(t("Confirm Delete", "Löschen bestätigen"))
                                         .color(p.danger)
                                         .strong(),
                                 )
@@ -3419,14 +3417,14 @@ impl OtterApp {
             card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    egui::RichText::new(format!("Music (mp3/) - {} file(s)", pen.music.len()))
+                    egui::RichText::new(tf!("Music (mp3/) - {} file(s)", "Musik (mp3/) – {} Datei(en)", pen.music.len()))
                         .size(15.0)
                         .strong(),
                 );
                 ui.add_space(6.0);
                 if pen.music.is_empty() {
                     ui.label(
-                        egui::RichText::new("No MP3/WAV tracks on the pen yet.").color(p.muted),
+                        egui::RichText::new(t("No MP3/WAV tracks on the pen yet.", "Noch keine MP3/WAV-Titel auf dem Stift.")).color(p.muted),
                     );
                 } else {
                     for (path, len) in &pen.music {
@@ -3437,7 +3435,7 @@ impl OtterApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui
-                                        .small_button(egui::RichText::new("Delete").color(p.danger))
+                                        .small_button(egui::RichText::new(t("Delete", "Löschen")).color(p.danger))
                                         .clicked()
                                     {
                                         self.confirm_delete_music = Some(path.clone());
@@ -3527,19 +3525,18 @@ impl OtterApp {
         if self.recordings_dir_missing() {
             ui.add_space(6.0);
             ui.label(small(
-                format!(
-                    "Recordings backup folder not found: {}. Is its drive connected?",
+                tf!("Recordings backup folder not found: {}. Is its drive connected?", "Sicherungsordner für Aufnahmen nicht gefunden: {}. Ist das Laufwerk angeschlossen?",
                     self.cfg.recordings_dir().display()
                 ),
                 p.warn,
             ));
             ui.horizontal(|ui| {
-                if ui.small_button("Choose folder…").clicked() {
+                if ui.small_button(t("Choose folder…", "Ordner wählen…")).clicked() {
                     self.choose_recordings_dir();
                 }
                 if ui
-                    .small_button("Start a new backup here")
-                    .on_hover_text("Use this folder again; the old backup stays wherever it is")
+                    .small_button(t("Start a new backup here", "Hier neu sichern"))
+                    .on_hover_text(t("Use this folder again; the old backup stays wherever it is", "Diesen Ordner wieder nutzen; die alte Sicherung bleibt, wo sie ist"))
                     .clicked()
                 {
                     self.cfg.recordings_backup_made = false;
@@ -3567,16 +3564,16 @@ impl OtterApp {
             p.muted,
         ));
         ui.horizontal(|ui| {
-            if ui.small_button("Back up").clicked() {
+            if ui.small_button(t("Back up", "Sichern")).clicked() {
                 self.rec.auto_running = true;
                 self.backup_recordings(new.iter().map(|k| k.1.clone()).collect());
             }
-            if ui.small_button("Not now").on_hover_text("Asked again when there are newer recordings").clicked() {
+            if ui.small_button(t("Not now", "Jetzt nicht")).on_hover_text(t("Asked again when there are newer recordings", "Wird bei neueren Aufnahmen wieder gefragt")).clicked() {
                 self.rec.not_now.extend(new.iter().cloned());
             }
             if ui
-                .small_button("Always")
-                .on_hover_text("Back up new recordings without asking (change under Music & Audio)")
+                .small_button(t("Always", "Immer"))
+                .on_hover_text(t("Back up new recordings without asking (change under Music & Audio)", "Neue Aufnahmen ohne Nachfrage sichern (änderbar unter Musik & Audio)"))
                 .clicked()
             {
                 self.cfg.always_backup_recordings = true;
@@ -3595,7 +3592,7 @@ impl OtterApp {
             let new_n = pen.recordings.iter().filter(|r| !self.rec.backed_up(&pen.pen_name, r)).count();
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(format!("Recordings on the pen ({})", pen.recordings.len()))
+                    egui::RichText::new(tf!("Recordings on the pen ({})", "Aufnahmen auf dem Stift ({})", pen.recordings.len()))
                         .size(15.0)
                         .strong(),
                 );
@@ -3605,14 +3602,14 @@ impl OtterApp {
             });
             ui.add_space(6.0);
             if pen.recordings.is_empty() {
-                ui.label(egui::RichText::new("No recordings on the pen.").color(p.muted));
+                ui.label(egui::RichText::new(t("No recordings on the pen.", "Keine Aufnahmen auf dem Stift.")).color(p.muted));
                 return;
             }
             ui.horizontal(|ui| {
-                if ui.small_button("Select all").clicked() {
+                if ui.small_button(t("Select all", "Alle auswählen")).clicked() {
                     self.rec.sel_pen = pen.recordings.iter().map(|r| r.rel.clone()).collect();
                 }
-                if ui.small_button("Select not backed up").clicked() {
+                if ui.small_button(t("Select not backed up", "Ungesicherte auswählen")).clicked() {
                     self.rec.sel_pen = pen
                         .recordings
                         .iter()
@@ -3620,13 +3617,13 @@ impl OtterApp {
                         .map(|r| r.rel.clone())
                         .collect();
                 }
-                if ui.small_button("None").clicked() {
+                if ui.small_button(t("None", "Keine")).clicked() {
                     self.rec.sel_pen.clear();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let n = self.rec.sel_pen.len();
                     if ui
-                        .add_enabled(n > 0 && !busy, primary_button(p, &format!("Back up selected ({n})")))
+                        .add_enabled(n > 0 && !busy, primary_button(p, &tf!("Back up selected ({n})", "Auswahl sichern ({n})")))
                         .clicked()
                     {
                         let rels = self.rec.sel_pen.iter().cloned().collect();
@@ -3651,9 +3648,9 @@ impl OtterApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(egui::RichText::new(human(r.size)).monospace().color(p.muted));
                         if self.rec.backed_up(&pen.pen_name, r) {
-                            pill(ui, "backed up", p.success, p.success_soft);
+                            pill(ui, t("backed up", "gesichert"), p.success, p.success_soft);
                         } else {
-                            pill(ui, "new", p.warn, p.warn_soft);
+                            pill(ui, t("new", "neu"), p.warn, p.warn_soft);
                         }
                     });
                 });
@@ -3666,21 +3663,21 @@ impl OtterApp {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(format!("Recordings backup ({})", self.rec.entries.len()))
+                    egui::RichText::new(tf!("Recordings backup ({})", "Sicherung der Aufnahmen ({})", self.rec.entries.len()))
                         .size(15.0)
                         .strong(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Change folder…").clicked() {
+                    if ui.small_button(t("Change folder…", "Ordner ändern…")).clicked() {
                         self.choose_recordings_dir();
                     }
-                    if ui.small_button("Open folder").clicked() {
+                    if ui.small_button(t("Open folder", "Ordner öffnen")).clicked() {
                         let _ = std::fs::create_dir_all(&dir);
                         crate::report::open(&dir.display().to_string());
                     }
                     if ui
-                        .add_enabled(!busy, egui::Button::new("Import files…").small())
-                        .on_hover_text("Add recordings from anywhere, e.g. an old backup, to restore them later")
+                        .add_enabled(!busy, egui::Button::new(t("Import files…", "Dateien importieren…")).small())
+                        .on_hover_text(t("Add recordings from anywhere, e.g. an old backup, to restore them later", "Aufnahmen von woanders hinzufügen, z. B. aus einer alten Sicherung"))
                         .clicked()
                         && let Some(files) = rfd::FileDialog::new()
                             .add_filter("Audio", &["wav", "WAV", "mp3", "MP3", "amr", "AMR"])
@@ -3696,8 +3693,8 @@ impl OtterApp {
             }
             let mut auto = self.cfg.always_backup_recordings;
             if ui
-                .checkbox(&mut auto, "Always back up new recordings automatically")
-                .on_hover_text("Off: Otter asks in the pen card when there are new recordings. Nothing in the backup is ever overwritten or deleted.")
+                .checkbox(&mut auto, t("Always back up new recordings automatically", "Neue Aufnahmen immer automatisch sichern"))
+                .on_hover_text(t("Off: Otter asks in the pen card when there are new recordings. Nothing in the backup is ever overwritten or deleted.", "Aus: Otter fragt in der Stift-Karte, wenn es neue Aufnahmen gibt. In der Sicherung wird nie etwas überschrieben oder gelöscht."))
                 .changed()
             {
                 self.cfg.always_backup_recordings = auto;
@@ -3706,12 +3703,12 @@ impl OtterApp {
             }
             ui.add_space(6.0);
             if self.rec.entries.is_empty() {
-                ui.label(egui::RichText::new("Nothing backed up yet.").color(p.muted));
+                ui.label(egui::RichText::new(t("Nothing backed up yet.", "Noch nichts gesichert.")).color(p.muted));
                 return;
             }
             let on_pen: BTreeSet<&str> = pen.recordings.iter().map(|r| r.rel.as_str()).collect();
             ui.horizontal(|ui| {
-                if ui.small_button("Select all").clicked() {
+                if ui.small_button(t("Select all", "Alle auswählen")).clicked() {
                     self.rec.sel_lib = self.rec.entries.iter().map(|e| e.file.clone()).collect();
                 }
                 let gone: Vec<String> = crate::recordings::gone(&self.rec.entries, &pen.pen_name, &pen.recordings)
@@ -3720,8 +3717,8 @@ impl OtterApp {
                     .collect();
                 if !gone.is_empty()
                     && ui
-                        .add_enabled(!busy, egui::Button::new(format!("Restore deleted from pen ({})", gone.len())).small())
-                        .on_hover_text("Put back the newest backup of every recording that is no longer on this pen")
+                        .add_enabled(!busy, egui::Button::new(tf!("Restore deleted from pen ({})", "Vom Stift gelöschte zurückspielen ({})", gone.len())).small())
+                        .on_hover_text(t("Put back the newest backup of every recording that is no longer on this pen", "Die neueste Sicherung jeder Aufnahme zurückspielen, die nicht mehr auf dem Stift ist"))
                         .clicked()
                 {
                     let _ = self.worker.cmd_tx.send(Command::RestoreRecordings {
@@ -3731,7 +3728,7 @@ impl OtterApp {
                         replace: false,
                     });
                 }
-                if ui.small_button("Select missing on pen").clicked() {
+                if ui.small_button(t("Select missing on pen", "Auf dem Stift fehlende auswählen")).clicked() {
                     self.rec.sel_lib = self
                         .rec
                         .entries
@@ -3740,15 +3737,15 @@ impl OtterApp {
                         .map(|e| e.file.clone())
                         .collect();
                 }
-                if ui.small_button("None").clicked() {
+                if ui.small_button(t("None", "Keine")).clicked() {
                     self.rec.sel_lib.clear();
                 }
-                ui.checkbox(&mut self.rec.replace, "Replace different files with the same name")
-                    .on_hover_text("Off: a different recording already on the pen under that name is kept, and the restore of that one is skipped");
+                ui.checkbox(&mut self.rec.replace, t("Replace different files with the same name", "Abweichende Dateien gleichen Namens ersetzen"))
+                    .on_hover_text(t("Off: a different recording already on the pen under that name is kept, and the restore of that one is skipped", "Aus: eine andere Aufnahme gleichen Namens auf dem Stift bleibt, diese wird übersprungen"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let n = self.rec.sel_lib.len();
                     if ui
-                        .add_enabled(n > 0 && !busy, primary_button(p, &format!("Restore to pen ({n})")))
+                        .add_enabled(n > 0 && !busy, primary_button(p, &tf!("Restore to pen ({n})", "Auf den Stift zurückspielen ({n})")))
                         .clicked()
                     {
                         let _ = self.worker.cmd_tx.send(Command::RestoreRecordings {
@@ -3772,8 +3769,7 @@ impl OtterApp {
                             self.rec.sel_lib.remove(&e.file);
                         }
                     }
-                    ui.label(&e.file).on_hover_text(format!(
-                        "From pen {} as {}\nBacked up {}",
+                    ui.label(&e.file).on_hover_text(tf!("From pen {} as {}\nBacked up {}", "Vom Stift {} als {}\nGesichert {}",
                         e.pen,
                         e.rel,
                         e.added.get(..16).unwrap_or(&e.added).replace('T', " ")
@@ -3781,7 +3777,7 @@ impl OtterApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(egui::RichText::new(human(e.size)).monospace().color(p.muted));
                         if !on_pen.contains(e.rel.as_str()) {
-                            pill(ui, "not on pen", p.warn, p.warn_soft);
+                            pill(ui, t("not on pen", "nicht auf dem Stift"), p.warn, p.warn_soft);
                         }
                     });
                 });
@@ -3791,7 +3787,7 @@ impl OtterApp {
 
     fn render_device(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.heading(
-            egui::RichText::new("Device, Auto-Update & Bluetooth")
+            egui::RichText::new(t("Device, Auto-Update & Bluetooth", "Gerät, Updates & Bluetooth"))
                 .size(22.0)
                 .strong(),
         );
@@ -3800,24 +3796,39 @@ impl OtterApp {
         egui::ScrollArea::vertical().show(ui, |ui| {
             card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new("Sync & Download Engine").size(15.0).strong());
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Sprache / Language").size(15.0).strong());
+                    for (code, name) in [("de", "Deutsch"), ("en", "English")] {
+                        if ui.selectable_label(self.cfg.language == code, name).clicked() && self.cfg.language != code {
+                            self.cfg.language = code.into();
+                            crate::lang::set_german(code == "de");
+                            self.tip.reset_filters();
+                            let _ = self.cfg.save();
+                        }
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(egui::RichText::new(t("Sync & Download Engine", "Abgleich & Downloads")).size(15.0).strong());
                 ui.add_space(6.0);
                 let mut changed = false;
                 changed |= ui
-                    .checkbox(&mut self.cfg.auto_sync_on_connect, "Auto-sync & update pen automatically when plugged in")
+                    .checkbox(&mut self.cfg.auto_sync_on_connect, t("Auto-sync & update pen automatically when plugged in", "Stift beim Einstecken automatisch abgleichen und aktualisieren"))
                     .changed();
                 changed |= ui
-                    .checkbox(&mut self.cfg.include_kondoo, "Include Kondoo Verlag books in catalog & updates")
+                    .checkbox(&mut self.cfg.include_kondoo, t("Include Kondoo Verlag books in catalog & updates", "Kondoo-Bücher in Katalog und Updates einbeziehen"))
                     .changed();
                 changed |= ui
-                    .checkbox(&mut self.cfg.include_software_updates, "Include pen firmware (firmwareV*.bin) & CD image (imageisoV*.iso) updates")
+                    .checkbox(&mut self.cfg.include_software_updates, t("Include pen firmware (firmwareV*.bin) & CD image (imageisoV*.iso) updates", "Firmware- (firmwareV*.bin) und CD-Image-Updates (imageisoV*.iso) einbeziehen"))
                     .changed();
                 changed |= ui
-                    .checkbox(&mut self.cfg.keep_cache, "Keep verified local download cache (~/.cache/otter) for instant reinstalls")
+                    .checkbox(&mut self.cfg.keep_cache, t("Keep verified local download cache (~/.cache/otter) for instant reinstalls", "Geprüfte Downloads zwischenspeichern (~/.cache/otter) für schnelles Neuinstallieren"))
                     .changed();
                 let mut auto_reports = self.cfg.error_reports == Some(true);
                 if ui
-                    .checkbox(&mut auto_reports, "Send error reports to the developer automatically (Sentry, EU; home folder and user name removed)")
+                    .checkbox(&mut auto_reports, t("Send error reports to the developer automatically (Sentry, EU; home folder and user name removed)", "Fehlerberichte automatisch an den Entwickler senden (Sentry, EU; persönlicher Ordner und Benutzername entfernt)"))
                     .changed()
                 {
                     self.set_error_reports(auto_reports);
@@ -3832,11 +3843,11 @@ impl OtterApp {
                         .filter_map(|e| e.metadata().ok().filter(|m| m.is_file()).map(|m| m.len()))
                         .sum();
                     ui.label(
-                        egui::RichText::new(format!("Local cache: {} ({})", human(cache_bytes), cache_dir.display()))
+                        egui::RichText::new(tf!("Local cache: {} ({})", "Zwischenspeicher: {} ({})", human(cache_bytes), cache_dir.display()))
                             .size(11.5)
                             .color(p.muted),
                     );
-                    if cache_bytes > 0 && ui.small_button("Clear Cache").clicked() {
+                    if cache_bytes > 0 && ui.small_button(t("Clear Cache", "Zwischenspeicher leeren")).clicked() {
                         if let Ok(rd) = std::fs::read_dir(&cache_dir) {
                             for e in rd.flatten() {
                                 if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
@@ -3844,24 +3855,24 @@ impl OtterApp {
                                 }
                             }
                         }
-                        self.banner = Some((true, "Cleared local download cache.".into(), Instant::now()));
+                        self.banner = Some((true, t("Cleared local download cache.", "Zwischenspeicher geleert.").into(), Instant::now()));
                     }
                 });
 
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Connections per file:");
+                    ui.label(t("Connections per file:", "Verbindungen pro Datei:"));
                     if ui.add(egui::Slider::new(&mut self.cfg.connections, 1..=8)).changed() {
                         changed = true;
                         let _ = self.worker.cmd_tx.send(Command::UpdateConnections(self.cfg.connections));
                     }
                     ui.label(
-                        egui::RichText::new("(4 recommended: ~80 MB/s on Tessloff; 8+ can trigger server timeouts)")
+                        egui::RichText::new(t("(4 recommended: ~80 MB/s on Tessloff; 8+ can trigger server timeouts)", "(4 empfohlen: ~80 MB/s bei Tessloff; ab 8 kann der Server abbrechen)"))
                             .size(11.5)
                             .color(p.muted),
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Parallel book downloads:");
+                    ui.label(t("Parallel book downloads:", "Bücher gleichzeitig laden:"));
                     changed |= ui.add(egui::Slider::new(&mut self.cfg.parallel, 1..=4)).changed();
                 });
                 if changed {
@@ -3874,13 +3885,13 @@ impl OtterApp {
             card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("App Auto-Update").size(15.0).strong());
+                    ui.label(egui::RichText::new(t("App Auto-Update", "App-Updates")).size(15.0).strong());
                     pill(ui, &format!("v{APP_VERSION}"), p.accent, p.accent_soft);
                 });
                 ui.add_space(6.0);
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new("Supports GitHub Releases API or a JSON manifest {version, url, sha256, notes}.")
+                        egui::RichText::new(t("Supports GitHub Releases API or a JSON manifest {version, url, sha256, notes}.", "GitHub-Releases-API oder ein JSON-Manifest {version, url, sha256, notes}."))
                             .size(11.5)
                             .color(p.muted),
                     )
@@ -3898,13 +3909,13 @@ impl OtterApp {
                     if edited {
                         let _ = self.cfg.save();
                     }
-                    if ui.button("Check Now").clicked() {
+                    if ui.button(t("Check Now", "Jetzt prüfen")).clicked() {
                         let _ = self.worker.cmd_tx.send(Command::CheckAppUpdate {
                             url: self.cfg.update_url.clone(),
                         });
                     }
                 });
-                if ui.checkbox(&mut self.cfg.auto_check_app_update, "Automatically check for app updates on launch").changed() {
+                if ui.checkbox(&mut self.cfg.auto_check_app_update, t("Automatically check for app updates on launch", "Beim Start automatisch nach App-Updates suchen")).changed() {
                     let _ = self.cfg.save();
                 }
                 if let Some(st) = &self.app_update_status {
@@ -3919,8 +3930,8 @@ impl OtterApp {
                     }
                     let waiting = self.app_update_pending.is_some();
                     if ui
-                        .add_enabled(!waiting, primary_button(p, &format!("Update now to v{}", info.latest)))
-                        .on_hover_text("Stops running transfers, installs the update and restarts Otter")
+                        .add_enabled(!waiting, primary_button(p, &tf!("Update now to v{}", "Jetzt auf v{} aktualisieren", info.latest)))
+                        .on_hover_text(t("Stops running transfers, installs the update and restarts Otter", "Beendet laufende Übertragungen, installiert das Update und startet Otter neu"))
                         .clicked()
                     {
                         if self.has_active_tasks() {
@@ -3942,7 +3953,7 @@ impl OtterApp {
                 }
                 if let Some(path) = self.app_updated_path.clone() {
                     ui.add_space(6.0);
-                    if ui.add(primary_button(p, "Restart Project Otter")).clicked()
+                    if ui.add(primary_button(p, t("Restart Project Otter", "Project Otter neu starten"))).clicked()
                         && let Err(e) = restart_into(&path)
                     {
                         self.push_log(LogLevel::Error, e.clone());
@@ -3957,9 +3968,9 @@ impl OtterApp {
                 card_frame(p).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Pen Hardware & Integrity").size(15.0).strong());
+                        ui.label(egui::RichText::new(t("Pen Hardware & Integrity", "Stift-Hardware & Prüfung")).size(15.0).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Verify Kondoo CRC32").clicked() {
+                            if ui.button(t("Verify Kondoo CRC32", "Kondoo-CRC32 prüfen")).clicked() {
                                 let _ = self.worker.cmd_tx.send(Command::VerifyKondoo { pen: pen.root.clone() });
                             }
                         });
@@ -3974,7 +3985,7 @@ impl OtterApp {
                     });
                     if !self.verify_rows.is_empty() {
                         ui.add_space(8.0);
-                        ui.label(egui::RichText::new("Kondoo CRC32 Verification").strong());
+                        ui.label(egui::RichText::new(t("Kondoo CRC32 Verification", "Kondoo-CRC32-Prüfung")).strong());
                         for (mid, title, st) in &self.verify_rows {
                             let ok = st.contains("Identical");
                             ui.horizontal(|ui| {
@@ -3992,7 +4003,7 @@ impl OtterApp {
             card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Bluetooth LE (Lumi Video / Links)").size(15.0).strong());
+                    ui.label(egui::RichText::new(t("Bluetooth LE (Lumi Video / Links)", "Bluetooth LE (Lumi-Videos / Links)")).size(15.0).strong());
                     pill(
                         ui,
                         &self.ble_status,
@@ -4004,16 +4015,16 @@ impl OtterApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.ble_name_filter)
-                            .hint_text("Optional pen name filter")
+                            .hint_text(t("Optional pen name filter", "Optional: Stiftname"))
                             .desired_width(220.0),
                     );
-                    ui.checkbox(&mut self.ble_auto_open, "Auto-open safe http(s) URLs");
+                    ui.checkbox(&mut self.ble_auto_open, t("Auto-open safe http(s) URLs", "Sichere http(s)-Links automatisch öffnen"));
                     if self.ble_running {
-                        if ui.button(egui::RichText::new("Stop BLE").color(p.danger)).clicked() {
+                        if ui.button(egui::RichText::new(t("Stop BLE", "BLE stoppen")).color(p.danger)).clicked() {
                             self.ble_running = false;
                             let _ = self.worker.cmd_tx.send(Command::StopBle);
                         }
-                    } else if ui.add(primary_button(p, "Start BLE Listener")).clicked() {
+                    } else if ui.add(primary_button(p, t("Start BLE Listener", "BLE-Empfang starten"))).clicked() {
                         self.ble_running = true;
                         let nf = if self.ble_name_filter.trim().is_empty() {
                             None
@@ -4032,7 +4043,7 @@ impl OtterApp {
                         ui.horizontal(|ui| {
                             ui.label(egui::RichText::new(label).size(12.0));
                             if let Some(u) = url
-                                && ui.small_button("Open").clicked()
+                                && ui.small_button(t("Open", "Öffnen")).clicked()
                             {
                                 crate::ble::open_safe_url(u);
                             }
@@ -4047,15 +4058,32 @@ impl OtterApp {
 /// "Delete", then "Yes, Delete" / "No"; true once confirmed. Right-to-left layouts.
 fn delete_buttons(ui: &mut egui::Ui, p: &Palette, confirm: &mut Option<String>, key: &str) -> bool {
     if confirm.as_deref() == Some(key) {
-        if ui.small_button("No").clicked() {
+        if ui.small_button(t("No", "Nein")).clicked() {
             *confirm = None;
         }
-        ui.small_button(egui::RichText::new("Yes, Delete").color(p.danger).strong())
+        ui.small_button(egui::RichText::new(t("Yes, Delete", "Ja, löschen")).color(p.danger).strong())
             .clicked()
     } else {
-        if ui.small_button(egui::RichText::new("Delete").color(p.danger)).clicked() {
+        if ui.small_button(egui::RichText::new(t("Delete", "Löschen")).color(p.danger)).clicked() {
             *confirm = Some(key.to_string());
         }
         false
+    }
+}
+
+/// Display name of a worker task (the English name is also its key).
+fn task_title(key: &str) -> &str {
+    match key {
+        "Pen sync" => t("Pen sync", "Stift-Abgleich"),
+        "Install" => t("Install", "Installieren"),
+        "Delete book" => t("Delete book", "Buch löschen"),
+        "Dismiss requested book" => t("Dismiss requested book", "Gewünschtes Buch verwerfen"),
+        "Clean junk" => t("Clean junk", "Reste entfernen"),
+        "Verify CRC" => t("Verify CRC", "CRC prüfen"),
+        "Add music" => t("Add music", "Musik hinzufügen"),
+        "Delete audio" => t("Delete audio", "Audio löschen"),
+        "Import book" => t("Import book", "Buch importieren"),
+        "Import files" => t("Import files", "Dateien importieren"),
+        other => other,
     }
 }

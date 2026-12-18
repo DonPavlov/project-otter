@@ -38,28 +38,29 @@ pub enum Phase {
 
 impl Phase {
     pub fn short_label(&self) -> String {
+        use crate::lang::{t, tf};
         match self {
-            Phase::Queued => "queued".into(),
-            Phase::Connecting => "connecting".into(),
-            Phase::FetchingCatalog => "fetching catalog".into(),
-            Phase::CheckingSizes => "checking sizes (HEAD)".into(),
+            Phase::Queued => t("queued", "wartet").into(),
+            Phase::Connecting => t("connecting", "verbinde").into(),
+            Phase::FetchingCatalog => t("fetching catalog", "lade Katalog").into(),
+            Phase::CheckingSizes => t("checking sizes (HEAD)", "prüfe Größen").into(),
             Phase::Downloading { segments } if *segments > 1 => {
-                format!("downloading ({segments} conns)")
+                tf!("downloading ({segments} conns)", "lade ({segments} Verbindungen)")
             }
-            Phase::Downloading { .. } => "downloading".into(),
-            Phase::Joining => "joining segments".into(),
-            Phase::ExtractingZip => "extracting zip".into(),
-            Phase::Verifying => "verifying CRC".into(),
-            Phase::WritingToPen => "writing to pen".into(),
-            Phase::FlushingFlash => "flushing pen flash (fsync)".into(),
+            Phase::Downloading { .. } => t("downloading", "lade").into(),
+            Phase::Joining => t("joining segments", "füge zusammen").into(),
+            Phase::ExtractingZip => t("extracting zip", "entpacke zip").into(),
+            Phase::Verifying => t("verifying CRC", "prüfe CRC").into(),
+            Phase::WritingToPen => t("writing to pen", "schreibe auf den Stift").into(),
+            Phase::FlushingFlash => t("flushing pen flash (fsync)", "schreibe Puffer (fsync)").into(),
             Phase::Retrying {
                 attempt,
                 max,
                 reason,
-            } => format!("retry {attempt}/{max}: {reason}"),
-            Phase::Done => "done".into(),
-            Phase::Failed(e) => format!("failed: {e}"),
-            Phase::Cancelled => "cancelled".into(),
+            } => tf!("retry {attempt}/{max}: {reason}", "Versuch {attempt}/{max}: {reason}"),
+            Phase::Done => t("done", "fertig").into(),
+            Phase::Failed(e) => tf!("failed: {e}", "fehlgeschlagen: {e}"),
+            Phase::Cancelled => t("cancelled", "abgebrochen").into(),
         }
     }
 

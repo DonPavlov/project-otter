@@ -133,22 +133,23 @@ impl Catalog {
 pub fn category_of(name: &str) -> &'static str {
     let n = name.to_lowercase();
     let has = |w: &str| n.contains(w);
+    use crate::lang::t;
     if n.starts_with("create") || has(" create ") || has("_create_") {
         "CREATE"
     } else if n.starts_with("www") {
-        "Non-fiction (WWW)"
+        t("Non-fiction (WWW)", "Sachwissen (WWW)")
     } else if has("puzzle") {
         "Puzzles"
     } else if has("quiz") {
-        "Quizzes"
+        t("Quizzes", "Quiz")
     } else if has("lern") || n.starts_with("lsw") {
-        "Learning"
+        t("Learning", "Lernen")
     } else if has("weltkarte") || has("weltatlas") || has("globus") {
-        "Atlas & globe"
+        t("Atlas & globe", "Atlas & Globus")
     } else if has("starter") {
-        "Starter sets"
+        t("Starter sets", "Startersets")
     } else {
-        "Books & games"
+        t("Books & games", "Bücher & Spiele")
     }
 }
 
@@ -938,7 +939,17 @@ impl TiptoiPen {
         match (self.log.serial.as_str(), self.log.language.as_str()) {
             ("", _) => format!("tiptoi ({})", self.root.display()),
             (s, "") => format!("tiptoi {s}"),
-            (s, l) => format!("tiptoi {s} ({})", l.to_lowercase()),
+            (s, l) => {
+                let lang = match (crate::lang::de(), l.to_uppercase().as_str()) {
+                    (true, "GERMAN") => "deutsch".to_string(),
+                    (true, "ENGLISH") => "englisch".to_string(),
+                    (true, "FRENCH") => "französisch".to_string(),
+                    (true, "ITALIAN") => "italienisch".to_string(),
+                    (true, "DUTCH") => "niederländisch".to_string(),
+                    _ => l.to_lowercase(),
+                };
+                format!("tiptoi {s} ({lang})")
+            }
         }
     }
 

@@ -44,6 +44,8 @@ pub struct AppConfig {
     pub tiptoi_pen: Option<String>,
     /// Backup folder for tiptoi pens (None = Documents/Otter tiptoi Backups).
     pub tiptoi_backup_dir: Option<PathBuf>,
+    /// GUI language: "de" or "en".
+    pub language: String,
 }
 
 impl Default for AppConfig {
@@ -65,6 +67,7 @@ impl Default for AppConfig {
             store: "bookii".into(),
             tiptoi_pen: None,
             tiptoi_backup_dir: None,
+            language: "de".into(),
         }
     }
 }

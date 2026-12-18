@@ -13,6 +13,7 @@ All notable changes to Project Otter. Versions follow [semantic versioning](http
 - The same commands on the command line: `otter tiptoi ...`.
 
 - tiptoi titles show their cover pictures.
+- Otter speaks German. English can be chosen under **Gerät & Updates → Sprache / Language**; the command line stays English.
 
 ### Changed
 - Transfers of both kinds of pens show in one bar at the bottom, whichever store you are looking at.

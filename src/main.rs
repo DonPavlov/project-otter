@@ -12,6 +12,7 @@ mod paths;
 mod pen;
 mod progress;
 mod recordings;
+mod lang;
 mod report;
 mod search;
 mod sync;

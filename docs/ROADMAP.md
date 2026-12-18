@@ -10,7 +10,6 @@ Ideas and next steps, roughly in order. Nothing here is promised.
   [linux-tiptoi-manager](https://github.com/hubelbubel/linux-tiptoi-manager); to be written
   independently for Otter's unified index (`index.rs`) and the tiptoi catalog.
 - **Title descriptions** (short blurb, age range) where a public source lists them.
-- **German user interface**, with English kept as the second language.
 - **Demo pen.** A built-in fake pen (BOOKii and tiptoi) to try every screen without hardware,
   also used for GUI tests.
 - **GUI tests in CI.** Headless runs (Xvfb + scripted clicks) against fake pens and a local test

@@ -1,6 +1,7 @@
 //! GUI for tiptoi pens: pen picker, My pen, tiptoi catalog, Device & Backups.
 //! All network and USB I/O runs off-thread and reports through `ProgressEvent` + `Msg`.
 
+use crate::lang::{t, tf};
 use super::covers::{self, Covers};
 use super::theme::{Palette, card_frame, pill, primary_button};
 use crate::pen::human;
@@ -34,6 +35,8 @@ enum Filter {
 
 enum Job {
     Install(Vec<Product>),
+    /// Same as Install, for titles already on the pen.
+    Update(Vec<Product>),
     Import(Vec<PathBuf>),
     Delete(String),
     CleanJunk,
@@ -218,10 +221,10 @@ impl TiptoiUi {
             return;
         }
         if self.pen().is_none() {
-            self.banner = Some((false, "Connect a tiptoi pen before dropping .gme files.".into(), Instant::now()));
+            self.banner = Some((false, t("Connect a tiptoi pen before dropping .gme files.", "Zuerst einen tiptoi-Stift anschließen, dann .gme-Dateien hineinziehen.").into(), Instant::now()));
             return;
         }
-        self.start(&format!("Importing {} .gme file(s)", files.len()), Job::Import(files));
+        self.start(&tf!("Importing {} .gme file(s)", "Importiere {} .gme-Datei(en)", files.len()), Job::Import(files));
     }
 
     fn spawn<F: FnOnce(Sender<Msg>) + Send + 'static>(&self, f: F) {
@@ -257,6 +260,11 @@ impl TiptoiUi {
                 let _ = tx.send(Msg::Articles(a));
             }
         });
+    }
+
+    /// Category names follow the UI language, so a language switch starts from "All" again.
+    pub fn reset_filters(&mut self) {
+        self.category = "All".into();
     }
 
     pub fn pin(&mut self, root: PathBuf) {
@@ -321,8 +329,9 @@ impl TiptoiUi {
                 None,
             ));
             let tid = sink.start(label.clone(), 0, Phase::Connecting, None);
+            let updating = matches!(job, Job::Update(_));
             let res: anyhow::Result<String> = (|| match job {
-                Job::Install(list) => Self::rt().block_on(async {
+                Job::Install(list) | Job::Update(list) => Self::rt().block_on(async {
                     let c = crate::api::Client::new(1)?.http;
                     for p in &list {
                         let t = sink.start(
@@ -335,10 +344,12 @@ impl TiptoiUi {
                         pen.put_verified(&cached, &p.file_name(), sink.as_ref(), t, None)?;
                         sink.finish(t, true, format!("{} installed", p.name));
                     }
-                    let verb = if label.starts_with("Updating") { "updated" } else { "installed" };
-                    Ok(match list.len() {
-                        1 => format!("{} {verb}", list[0].name.replace('_', " ")),
-                        n => format!("{n} titles {verb}"),
+                    let name = list.first().map(|p| p.name.replace('_', " ")).unwrap_or_default();
+                    Ok(match (list.len(), updating) {
+                        (1, true) => tf!("{name} updated", "{name} aktualisiert"),
+                        (1, false) => tf!("{name} installed", "{name} installiert"),
+                        (n, true) => tf!("{n} titles updated", "{n} Titel aktualisiert"),
+                        (n, false) => tf!("{n} titles installed", "{n} Titel installiert"),
                     })
                 }),
                 Job::Import(files) => {
@@ -349,7 +360,7 @@ impl TiptoiUi {
                             .and_then(|s| s.to_str())
                             .unwrap_or("title.gme")
                             .to_string();
-                        let t = sink.start(format!("Importing {name}"), 0, Phase::WritingToPen, None);
+                        let t = sink.start(tf!("Importing {name}", "Importiere {name}"), 0, Phase::WritingToPen, None);
                         pen.import_local_gme(&src, sink.as_ref(), t)?;
                         sink.finish(t, true, format!("{name} imported"));
                         n += 1;
@@ -358,15 +369,15 @@ impl TiptoiUi {
                 }
                 Job::Delete(f) => {
                     pen.delete(&f)?;
-                    Ok(format!("Deleted {f}"))
+                    Ok(tf!("Deleted {f}", "{f} gelöscht"))
                 }
                 Job::CleanJunk => {
                     let (count, freed) = pen.clean_junk()?;
-                    Ok(format!("Removed {count} junk item(s), freed {}", human(freed)))
+                    Ok(tf!("Removed {count} junk item(s), freed {}", "{count} Reste entfernt, {} frei geworden", human(freed)))
                 }
                 Job::Backup(dir) => {
                     let d = tiptoi::backup_with_progress(&pen, &dir, sink.as_ref(), tid)?;
-                    Ok(format!("Backup saved to {}", d.display()))
+                    Ok(tf!("Backup saved to {}", "Sicherung gespeichert unter {}", d.display()))
                 }
                 Job::Restore(dir) => {
                     let n = tiptoi::restore_with_progress(&pen, &dir, false, sink.as_ref(), tid)?;
@@ -375,7 +386,7 @@ impl TiptoiUi {
                 Job::StageFirmware(fw) => Self::rt().block_on(async {
                     let c = crate::api::Client::new(1)?.http;
                     let file = pen.stage_firmware(&c, &fw, sink.as_ref(), tid).await?;
-                    Ok(format!("Staged {file} on pen; disconnect and power on pen to apply"))
+                    Ok(tf!("Staged {file} on pen; disconnect and power on pen to apply", "{file} liegt auf dem Stift; Stift abziehen und einschalten, um es aufzuspielen"))
                 }),
                 Job::Eject => {
                     pen.eject()?;
@@ -516,19 +527,19 @@ impl TiptoiUi {
         let badges = [
             (
                 TipTab::MyPen,
-                "My pen",
+                t("My pen", "Mein Stift"),
                 (!self.titles.is_empty()).then(|| self.titles.len().to_string()),
                 upd > 0,
             ),
             (
                 TipTab::Catalog,
-                "tiptoi catalog",
+                t("tiptoi catalog", "tiptoi-Katalog"),
                 self.catalog.as_ref().map(|c| c.products.len().to_string()),
                 false,
             ),
             (
                 TipTab::Backups,
-                "Device & Backups",
+                t("Device & Backups", "Gerät & Sicherungen"),
                 fw_upd.then(|| "FW".into()),
                 fw_upd,
             ),
@@ -584,11 +595,11 @@ impl TiptoiUi {
                     ui.set_width(ui.available_width());
                     if let Some(pen) = self.pen().cloned() {
                         ui.horizontal(|ui| {
-                            pill(ui, "CONNECTED", p.success, p.success_soft);
+                            pill(ui, t("CONNECTED", "VERBUNDEN"), p.success, p.success_soft);
                             if crate::pen::Pen::writing() {
-                                pill(ui, "Writing", p.danger, p.danger_soft);
+                                pill(ui, t("Writing", "Schreibt"), p.danger, p.danger_soft);
                             } else if crate::pen::Pen::mounted_read_only(&pen.root) == Some(true) {
-                                pill(ui, "Safe to unplug", p.success, p.success_soft);
+                                pill(ui, t("Safe to unplug", "Kann abgezogen werden"), p.success, p.success_soft);
                             }
                         });
                         ui.add_space(4.0);
@@ -604,16 +615,16 @@ impl TiptoiUi {
                             ui.add_space(4.0);
                             ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
                             ui.label(
-                                egui::RichText::new(format!("{} free of {}", human(free), human(total)))
+                                egui::RichText::new(tf!("{} free of {}", "{} frei von {}", human(free), human(total)))
                                     .size(11.5)
                                     .color(p.muted),
                             );
                         }
                     } else {
-                        pill(ui, "NO TIPTOI PEN", p.muted, p.surface_alt);
+                        pill(ui, t("NO TIPTOI PEN", "KEIN TIPTOI-STIFT"), p.muted, p.surface_alt);
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new("Connect a tiptoi pen via USB and switch it on.")
+                            egui::RichText::new(t("Connect a tiptoi pen via USB and switch it on.", "tiptoi-Stift per USB anschließen und einschalten."))
                                 .size(12.0)
                                 .color(p.muted),
                         );
@@ -639,7 +650,7 @@ impl TiptoiUi {
                     ui.horizontal(|ui| {
                         ui.add(egui::Label::new(egui::RichText::new(&msg).color(fg).strong()).wrap());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Dismiss").clicked() {
+                            if ui.small_button(t("Dismiss", "Ausblenden")).clicked() {
                                 self.banner = None;
                             }
                         });
@@ -667,11 +678,11 @@ impl TiptoiUi {
                 ui.label(egui::RichText::new(&j.label).strong());
                 pill(ui, &j.phase.short_label(), p.accent, p.accent_soft);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Cancel").clicked() {
+                    if ui.small_button(t("Cancel", "Abbrechen")).clicked() {
                         cancel.store(true, Ordering::Relaxed);
                     }
                     if let Some(secs) = eta {
-                        ui.label(egui::RichText::new(format!("ETA {secs}s")).color(p.muted).size(12.0));
+                        ui.label(egui::RichText::new(tf!("ETA {secs}s", "noch {secs} s")).color(p.muted).size(12.0));
                     }
                     if speed > 1.0 {
                         ui.label(
@@ -708,7 +719,7 @@ impl TiptoiUi {
         }
         card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.heading("No tiptoi pen connected");
+            ui.heading(t("No tiptoi pen connected", "Kein tiptoi-Stift angeschlossen"));
             ui.label(
                 egui::RichText::new(
                     "Connect a tiptoi pen with its USB cable and switch it on. Otter mounts it read-only while idle and shows it here.",
@@ -739,7 +750,7 @@ impl TiptoiUi {
                         ui.label(egui::RichText::new(pen.display_name()).size(20.0).strong());
                         pill(ui, pen.log.rev.label(), p.accent, p.accent_soft);
                         if pen.log.rev.supports_create() {
-                            pill(ui, "CREATE mic", p.success, p.success_soft);
+                            pill(ui, t("CREATE mic", "CREATE-Mikrofon"), p.success, p.success_soft);
                         }
                     });
                     ui.label(
@@ -756,18 +767,18 @@ impl TiptoiUi {
                         ui.add(
                             egui::ProgressBar::new(used)
                                 .desired_width(320.0)
-                                .text(format!("{} free of {}", human(free), human(total))),
+                                .text(tf!("{} free of {}", "{} frei von {}", human(free), human(total))),
                         );
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(!busy, egui::Button::new("Eject")).clicked() {
-                        self.start("Ejecting the pen", Job::Eject);
+                    if ui.add_enabled(!busy, egui::Button::new(t("Eject", "Auswerfen"))).clicked() {
+                        self.start(t("Ejecting the pen", "Werfe den Stift aus"), Job::Eject);
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Back up")).clicked() {
-                        self.start("Backing up the pen", Job::Backup(self.backup_dir.clone()));
+                    if ui.add_enabled(!busy, egui::Button::new(t("Back up", "Sichern"))).clicked() {
+                        self.start(t("Backing up the pen", "Sichere den Stift"), Job::Backup(self.backup_dir.clone()));
                     }
-                    if ui.add_enabled(!busy, egui::Button::new("Import .gme…")).clicked()
+                    if ui.add_enabled(!busy, egui::Button::new(t("Import .gme…", ".gme importieren…"))).clicked()
                         && let Some(files) = rfd::FileDialog::new()
                             .add_filter("tiptoi audio", &["gme", "GME"])
                             .pick_files()
@@ -776,7 +787,7 @@ impl TiptoiUi {
                     }
                     if junk_count > 0
                         && ui
-                            .add_enabled(!busy, egui::Button::new(format!("Clean junk ({})", human(junk_bytes))))
+                            .add_enabled(!busy, egui::Button::new(tf!("Clean junk ({})", "Reste entfernen ({})", human(junk_bytes))))
                             .clicked()
                     {
                         clean_now = true;
@@ -784,7 +795,7 @@ impl TiptoiUi {
                     if !outdated.is_empty() {
                         // Blinks for a moment after a click on the "Updates" badge.
                         let now = Instant::now();
-                        let mut btn = primary_button(p, &format!("Update all ({})", outdated.len()));
+                        let mut btn = primary_button(p, &tf!("Update all ({})", "Alle aktualisieren ({})", outdated.len()));
                         if let Some(until) = self.flash_update.filter(|u| now < *u) {
                             ui.ctx().request_repaint_after(Duration::from_millis(60));
                             if ((until - now).as_millis() / 300).is_multiple_of(2) {
@@ -793,7 +804,7 @@ impl TiptoiUi {
                         }
                         if ui.add_enabled(!busy, btn).clicked() {
                             self.flash_update = None;
-                            self.start("Updating titles", Job::Install(outdated.clone()));
+                            self.start(t("Updating titles", "Aktualisiere Titel"), Job::Update(outdated.clone()));
                         }
                     }
                 });
@@ -803,25 +814,25 @@ impl TiptoiUi {
         if !import_paths.is_empty() {
             self.import_files(import_paths);
         } else if clean_now {
-            self.start("Cleaning OS junk and .part files", Job::CleanJunk);
+            self.start(t("Removing junk and .part files", "Entferne Reste und .part-Dateien"), Job::CleanJunk);
         }
 
         ui.add_space(8.0);
         if self.titles.is_empty() {
-            ui.label(egui::RichText::new("No titles on this pen yet. Pick some in the tiptoi catalog or drop .gme files here.").color(p.muted));
+            ui.label(egui::RichText::new(t("No titles on this pen yet. Pick some in the tiptoi catalog or drop .gme files here.", "Noch keine Titel auf dem Stift. Im tiptoi-Katalog aussuchen oder .gme-Dateien hierher ziehen.")).color(p.muted));
             return;
         }
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.pen_query)
-                    .hint_text("Search titles on the pen")
+                    .hint_text(t("Search titles on the pen", "Titel auf dem Stift suchen"))
                     .desired_width(280.0),
             );
-            if !self.pen_query.is_empty() && ui.small_button("Clear").clicked() {
+            if !self.pen_query.is_empty() && ui.small_button(t("Clear", "Leeren")).clicked() {
                 self.pen_query.clear();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(if self.grid_view { "List" } else { "Grid" }).clicked() {
+                if ui.button(if self.grid_view { t("List", "Liste") } else { t("Grid", "Kacheln") }).clicked() {
                     self.grid_view = !self.grid_view;
                 }
             });
@@ -876,9 +887,9 @@ impl TiptoiUi {
         match act {
             Some(Act::Delete(f)) => {
                 self.confirm_delete = None;
-                self.start(&format!("Deleting {f}"), Job::Delete(f));
+                self.start(&tf!("Deleting {f}", "Lösche {f}"), Job::Delete(f));
             }
-            Some(Act::Update(pr)) => self.start(&format!("Updating {}", pr.name), Job::Install(vec![pr])),
+            Some(Act::Update(pr)) => self.start(&tf!("Updating {}", "Aktualisiere {}", pr.name), Job::Update(vec![pr])),
             None => {}
         }
     }
@@ -886,14 +897,14 @@ impl TiptoiUi {
     fn catalog_view(&mut self, ui: &mut egui::Ui, p: &Palette, covers: &mut Covers) {
         let Some(cat) = self.catalog.clone() else {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Loading tiptoi catalog…").color(p.muted));
+                ui.label(egui::RichText::new(t("Loading tiptoi catalog…", "Lade tiptoi-Katalog…")).color(p.muted));
                 if self.catalog_loading {
                     ui.spinner();
                 }
             });
             if let Some(e) = &self.catalog_error {
-                ui.colored_label(p.danger, format!("Catalog: {e}"));
-                if ui.button("Retry").clicked() {
+                ui.colored_label(p.danger, tf!("Catalog: {e}", "Katalog: {e}"));
+                if ui.button(t("Retry", "Erneut versuchen")).clicked() {
                     self.load_catalog(true);
                 }
             }
@@ -908,29 +919,29 @@ impl TiptoiUi {
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Search titles (e.g. bauernhof)")
+                    .hint_text(t("Search titles (e.g. bauernhof)", "Titel suchen (z. B. bauernhof)"))
                     .desired_width(250.0),
             );
             for (f, l) in [
-                (Filter::All, "All"),
-                (Filter::NotOnPen, "Not on pen"),
-                (Filter::OnPen, "On pen"),
-                (Filter::Updates, "Updates"),
+                (Filter::All, t("All", "Alle")),
+                (Filter::NotOnPen, t("Not on pen", "Nicht auf dem Stift")),
+                (Filter::OnPen, t("On pen", "Auf dem Stift")),
+                (Filter::Updates, t("Updates", "Updates")),
             ] {
                 ui.selectable_value(&mut self.filter, f, l);
             }
             egui::ComboBox::from_id_salt("tiptoi_cat_filter")
-                .selected_text(&self.category)
+                .selected_text(if self.category == "All" { t("All", "Alle") } else { self.category.as_str() })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.category, "All".into(), "All");
+                    ui.selectable_value(&mut self.category, "All".into(), t("All", "Alle"));
                     for c in &cats {
                         ui.selectable_value(&mut self.category, c.clone(), c);
                     }
                 });
-            if ui.button("Refresh").clicked() {
+            if ui.button(t("Refresh", "Neu laden")).clicked() {
                 self.load_catalog(true);
             }
-            if ui.button(if self.grid_view { "List" } else { "Grid" }).clicked() {
+            if ui.button(if self.grid_view { t("List", "Liste") } else { t("Grid", "Kacheln") }).clicked() {
                 self.grid_view = !self.grid_view;
             }
             if self.catalog_loading {
@@ -938,7 +949,7 @@ impl TiptoiUi {
             }
         });
         if let Some(e) = &self.catalog_error {
-            ui.colored_label(p.danger, format!("Catalog: {e}"));
+            ui.colored_label(p.danger, tf!("Catalog: {e}", "Katalog: {e}"));
         }
         ui.add_space(8.0);
 
@@ -963,7 +974,7 @@ impl TiptoiUi {
                 keep.then(|| (pr.clone(), on.is_some(), outdated))
             })
             .collect();
-        ui.label(egui::RichText::new(format!("{} title(s)", rows.len())).size(11.5).color(p.muted));
+        ui.label(egui::RichText::new(tf!("{} title(s)", "{} Titel", rows.len())).size(11.5).color(p.muted));
         ui.add_space(4.0);
         let mut install = None;
         let articles = self.articles.as_ref();
@@ -973,18 +984,18 @@ impl TiptoiUi {
             let sub = format!("{} · {}", pr.category(), pretty_date(&pr.version));
             let pills = |ui: &mut egui::Ui| {
                 if *on && !*outdated {
-                    pill(ui, "On pen", p.success, p.success_soft);
+                    pill(ui, t("On pen", "Auf dem Stift"), p.success, p.success_soft);
                 }
                 if pr.is_create() && !supports_create {
-                    pill(ui, "Needs CREATE pen", p.warn, p.warn_soft);
+                    pill(ui, t("Needs CREATE pen", "Braucht CREATE-Stift"), p.warn, p.warn_soft);
                 }
             };
             let mut buttons = |ui: &mut egui::Ui| {
                 if *outdated {
-                    if ui.add_enabled(!busy, primary_button(p, "Update")).clicked() {
+                    if ui.add_enabled(!busy, primary_button(p, t("Update", "Aktualisieren"))).clicked() {
                         install = Some(pr.clone());
                     }
-                } else if !*on && ui.add_enabled(!busy && have_pen, primary_button(p, "Install")).clicked() {
+                } else if !*on && ui.add_enabled(!busy && have_pen, primary_button(p, t("Install", "Installieren"))).clicked() {
                     install = Some(pr.clone());
                 }
             };
@@ -1013,7 +1024,7 @@ impl TiptoiUi {
             covers::list(ui, &rows, |ui, it| product_ui(ui, it, None));
         }
         if let Some(pr) = install {
-            self.start(&format!("Installing {}", pr.name), Job::Install(vec![pr]));
+            self.start(&tf!("Installing {}", "Installiere {}", pr.name), Job::Install(vec![pr]));
         }
     }
 
@@ -1026,12 +1037,11 @@ impl TiptoiUi {
             // Active pen hardware + firmware status.
             card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new("Pen Hardware & Firmware").strong().size(16.0));
+                ui.label(egui::RichText::new(t("Pen Hardware & Firmware", "Stift-Hardware & Firmware")).strong().size(16.0));
                 ui.add_space(4.0);
                 if let Some(pen) = &active {
-                    ui.label(format!("Serial: {}   Revision: {}", pen.log.serial, pen.log.rev.label()));
-                    ui.label(format!(
-                        "Firmware: {}   Language: {}   MCU: {}   CREATE mic: {}",
+                    ui.label(tf!("Serial: {}   Revision: {}", "Seriennummer: {}   Revision: {}", pen.log.serial, pen.log.rev.label()));
+                    ui.label(tf!("Firmware: {}   Language: {}   MCU: {}   CREATE mic: {}", "Firmware: {}   Sprache: {}   MCU: {}   CREATE-Mikrofon: {}",
                         pen.log.firmware,
                         pen.log.language,
                         pen.log.build,
@@ -1040,15 +1050,15 @@ impl TiptoiUi {
                     ui.add_space(6.0);
                     match pen.firmware_status(cat_fw.as_ref()) {
                         FirmwareStatus::UpToDate { pen_fw } => {
-                            pill(ui, &format!("Firmware {pen_fw} up to date"), p.success, p.success_soft);
+                            pill(ui, &tf!("Firmware {pen_fw} up to date", "Firmware {pen_fw} ist aktuell"), p.success, p.success_soft);
                         }
                         FirmwareStatus::UpdateAvailable { pen_fw, new_fw, target_file } => {
                             ui.horizontal(|ui| {
-                                pill(ui, &format!("Update {pen_fw} -> {new_fw} ({target_file})"), p.warn, p.warn_soft);
-                                if ui.add_enabled(!busy, primary_button(p, "Stage firmware update")).clicked()
+                                pill(ui, &tf!("Update {pen_fw} -> {new_fw} ({target_file})", "Update {pen_fw} → {new_fw} ({target_file})"), p.warn, p.warn_soft);
+                                if ui.add_enabled(!busy, primary_button(p, t("Stage firmware update", "Firmware-Update aufspielen"))).clicked()
                                     && let Some(fw) = cat_fw.clone()
                                 {
-                                    self.start(&format!("Staging firmware {new_fw}"), Job::StageFirmware(fw));
+                                    self.start(&tf!("Staging firmware {new_fw}", "Spiele Firmware {new_fw} auf"), Job::StageFirmware(fw));
                                 }
                             });
                         }
@@ -1062,11 +1072,11 @@ impl TiptoiUi {
                             );
                         }
                         FirmwareStatus::Unknown => {
-                            ui.label(egui::RichText::new("Firmware status unknown.").color(p.muted));
+                            ui.label(egui::RichText::new(t("Firmware status unknown.", "Firmware-Stand unbekannt.")).color(p.muted));
                         }
                     }
                 } else {
-                    ui.label(egui::RichText::new("No tiptoi pen connected right now.").color(p.muted));
+                    ui.label(egui::RichText::new(t("No tiptoi pen connected right now.", "Gerade ist kein tiptoi-Stift angeschlossen.")).color(p.muted));
                 }
             });
 
@@ -1075,20 +1085,20 @@ impl TiptoiUi {
             // Backup folder + actions.
             card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new("Backup folder").strong().size(15.0));
+                ui.label(egui::RichText::new(t("Backup folder", "Sicherungsordner")).strong().size(15.0));
                 ui.label(egui::RichText::new(self.backup_dir.display().to_string()).color(p.muted));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!busy && active.is_some(), primary_button(p, "Back up active pen")).clicked() {
-                        self.start("Backing up the pen", Job::Backup(self.backup_dir.clone()));
+                    if ui.add_enabled(!busy && active.is_some(), primary_button(p, t("Back up active pen", "Aktiven Stift sichern"))).clicked() {
+                        self.start(t("Backing up the pen", "Sichere den Stift"), Job::Backup(self.backup_dir.clone()));
                     }
-                    if ui.button("Choose folder").clicked()
+                    if ui.button(t("Choose folder", "Ordner wählen")).clicked()
                         && let Some(d) = rfd::FileDialog::new().set_directory(&self.backup_dir).pick_folder()
                     {
                         self.backup_dir = d;
                         self.backups_cache = tiptoi::list_all_backups(&self.backup_dir);
                     }
-                    if ui.button("Open folder").clicked() {
+                    if ui.button(t("Open folder", "Ordner öffnen")).clicked() {
                         let _ = std::fs::create_dir_all(&self.backup_dir);
                         open_path(&self.backup_dir);
                     }
@@ -1106,7 +1116,7 @@ impl TiptoiUi {
             if !tip_known.is_empty() {
                 card_frame(p).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(egui::RichText::new("Known tiptoi Pens (single-cable history)").strong());
+                    ui.label(egui::RichText::new(t("Known tiptoi Pens (single-cable history)", "Bekannte tiptoi-Stifte")).strong());
                     ui.add_space(4.0);
                     for k in tip_known {
                         let online = self.pens.iter().any(|x| x.key() == k.id);
@@ -1134,10 +1144,10 @@ impl TiptoiUi {
                 ui.add_space(10.0);
             }
 
-            ui.label(egui::RichText::new("Saved Backups").strong());
+            ui.label(egui::RichText::new(t("Saved Backups", "Gespeicherte Sicherungen")).strong());
             ui.add_space(4.0);
             if self.backups_cache.is_empty() {
-                ui.label(egui::RichText::new("No backups saved in this folder yet.").color(p.muted));
+                ui.label(egui::RichText::new(t("No backups saved in this folder yet.", "In diesem Ordner gibt es noch keine Sicherungen.")).color(p.muted));
             }
             let mut restore = None;
             for b in &self.backups_cache {
@@ -1161,7 +1171,7 @@ impl TiptoiUi {
                             }
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add_enabled(!busy && active.is_some(), egui::Button::new("Restore missing")).clicked() {
+                            if ui.add_enabled(!busy && active.is_some(), egui::Button::new(t("Restore missing", "Fehlende zurückspielen"))).clicked() {
                                 restore = Some(b.dir.clone());
                             }
                         });
@@ -1170,7 +1180,7 @@ impl TiptoiUi {
                 ui.add_space(4.0);
             }
             if let Some(dir) = restore {
-                self.start("Restoring titles", Job::Restore(dir));
+                self.start(t("Restoring titles", "Spiele Titel zurück"), Job::Restore(dir));
             }
         });
     }
@@ -1184,17 +1194,14 @@ fn tiptoi_stall_note(
     host: Option<&str>,
 ) -> Option<String> {
     match phase {
-        Phase::FlushingFlash if phase_secs >= 1.0 => Some(format!(
-            "Flushing to the pen ({phase_secs:.1}s) — do not unplug."
+        Phase::FlushingFlash if phase_secs >= 1.0 => Some(tf!("Flushing to the pen ({phase_secs:.1}s) — do not unplug.", "Schreibe auf den Stift ({phase_secs:.1} s) – nicht abziehen."
         )),
-        Phase::Retrying { attempt, max, reason } => Some(format!(
-            "Retrying ({attempt}/{max}) after {reason}; the download resumes where it stopped."
+        Phase::Retrying { attempt, max, reason } => Some(tf!("Retrying ({attempt}/{max}) after {reason}; the download resumes where it stopped.", "Neuer Versuch ({attempt}/{max}) nach {reason}; der Download macht dort weiter, wo er stand."
         )),
-        Phase::Downloading { .. } => Some(format!(
-            "No data from {} for {stalled_secs:.0}s.",
+        Phase::Downloading { .. } => Some(tf!("No data from {} for {stalled_secs:.0}s.", "Seit {stalled_secs:.0} s keine Daten von {}.",
             host.unwrap_or("the server")
         )),
-        Phase::WritingToPen => Some(format!("Pen write paused for {stalled_secs:.0}s.")),
+        Phase::WritingToPen => Some(tf!("Pen write paused for {stalled_secs:.0}s.", "Schreiben auf den Stift pausiert seit {stalled_secs:.0} s.")),
         _ => None,
     }
 }
@@ -1235,14 +1242,14 @@ fn pretty_date(d: &str) -> String {
     }
 }
 
-fn status_pills(ui: &mut egui::Ui, p: &Palette, t: &Installed, known: Option<&Product>, outdated: bool, have_cat: bool) {
-    if let Some(d) = t.date() {
+fn status_pills(ui: &mut egui::Ui, p: &Palette, item: &Installed, known: Option<&Product>, outdated: bool, have_cat: bool) {
+    if let Some(d) = item.date() {
         pill(ui, &pretty_date(d), p.muted, p.surface_alt);
     }
     match known {
-        Some(k) if outdated => pill(ui, &format!("New: {}", pretty_date(&k.version)), p.warn, p.warn_soft),
-        Some(_) => pill(ui, "Up to date", p.success, p.success_soft),
-        None if have_cat => pill(ui, "Not in catalog", p.muted, p.surface_alt),
+        Some(k) if outdated => pill(ui, &tf!("New: {}", "Neu: {}", pretty_date(&k.version)), p.warn, p.warn_soft),
+        Some(_) => pill(ui, t("Up to date", "Aktuell"), p.success, p.success_soft),
+        None if have_cat => pill(ui, t("Not in catalog", "Nicht im Katalog"), p.muted, p.surface_alt),
         None => {}
     }
 }
@@ -1251,7 +1258,7 @@ fn status_pills(ui: &mut egui::Ui, p: &Palette, t: &Installed, known: Option<&Pr
 fn title_buttons(
     ui: &mut egui::Ui,
     p: &Palette,
-    t: &Installed,
+    item: &Installed,
     known: Option<&Product>,
     outdated: bool,
     busy: bool,
@@ -1259,12 +1266,12 @@ fn title_buttons(
 ) -> Option<Act> {
     let mut act = None;
     ui.add_enabled_ui(!busy, |ui| {
-        if super::delete_buttons(ui, p, confirm, &t.file) {
-            act = Some(Act::Delete(t.file.clone()));
+        if super::delete_buttons(ui, p, confirm, &item.file) {
+            act = Some(Act::Delete(item.file.clone()));
         }
         if let (Some(k), true) = (known, outdated)
-            && confirm.as_deref() != Some(t.file.as_str())
-            && ui.add(primary_button(p, "Update")).clicked()
+            && confirm.as_deref() != Some(item.file.as_str())
+            && ui.add(primary_button(p, t("Update", "Aktualisieren"))).clicked()
         {
             act = Some(Act::Update(k.clone()));
         }
