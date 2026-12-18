@@ -1,9 +1,11 @@
 name: Release macOS
 
-# Only by hand (Actions → Release macOS → Run workflow, pick the release tag): macOS runners
-# cost ten times the minutes. Tests, builds and adds the Intel macOS binary to that tag's
+# Runs for every release, called by release.yml once the release exists; by hand (Actions →
+# Release macOS → Run workflow, pick the release tag) to redo it. macOS runners cost ten times
+# the minutes, so not on every push. Tests, builds and adds the Intel macOS binary to that tag's
 # release (Apple silicon Macs run it through Rosetta).
 on:
+  workflow_call:
   workflow_dispatch:
 
 permissions:

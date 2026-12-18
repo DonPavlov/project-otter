@@ -12,7 +12,7 @@ Ideas and next steps, roughly in order. Nothing here is promised.
 - **Title descriptions** (short blurb, age range) where a public source lists them.
 - **Demo pen.** A built-in fake pen (BOOKii and tiptoi) to try every screen without hardware,
   also used for GUI tests.
-- ~~**GUI tests in CI.**~~ Done in 0.8.9 ([ADR 0015](adr/0015-automated-gui-tests.md)). Next: more
+- ~~**GUI tests in CI.**~~ Done in 0.9.0 ([ADR 0015](adr/0015-automated-gui-tests.md)). Next: more
   screens (backups, firmware, music), and BOOKii installs against a local test server.
 
 ## DIY audio books

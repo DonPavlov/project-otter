@@ -2,7 +2,7 @@
 
 All notable changes to Project Otter. Versions follow [semantic versioning](https://semver.org).
 
-## 0.8.9 (2026-12-18)
+## 0.9.0 (2026-12-18)
 
 ### New
 - **tiptoi pens.** Otter now also manages tiptoi pens. A switch at the top of the sidebar picks BOOKii or tiptoi; each shows only its own pens and titles, so nothing ends up on the wrong pen.

@@ -115,3 +115,10 @@ jobs:
         with:
           body_path: notes.md
           files: artifacts/*
+
+  # Adds the macOS binary to the release just published.
+  macos:
+    name: macOS
+    needs: publish
+    uses: ./.github/workflows/release-macos.yml
+    secrets: inherit
