@@ -28,8 +28,13 @@ Observations (read-only on two pens, each backed up and verified by SHA-256 firs
   a tiptoi pen stop with a hint instead of writing anything.
 - **One list of connected pens** across both kinds; picking a pen switches to its store, and a
   newly plugged-in pen is selected while nothing is running.
-- **Only public, unauthenticated sources**: the catalog CSV (once a day, `netcache::daily`) and
-  the `.gme` URLs it lists, one resumable connection per file. No account, login or private API.
+- **Only public, unauthenticated sources**: the catalog CSV and the public audio-files service
+  page (each once a day, `netcache::daily`), the `.gme` URLs the catalog lists (one resumable
+  connection per file) and cover images (at most two downloads at once, cached). No account,
+  login or private API.
+- **Covers** come from article numbers on the service page: a catalog title matches a page title
+  with the same words (umlauts, case, camel case and filler words ignored) or the closest one
+  containing them all; ambiguous matches get no cover rather than a wrong one.
 - **Matching**: installed titles match catalog entries by file name first, by id only when the id
   is unique. Downloads must carry a valid `.gme` header; writes go through `.part`, `fsync`,
   read-back SHA-256 and rename, as for BOOKii books (ADR 0005, 0010).
@@ -47,5 +52,6 @@ limited to the file layout and compatibility rules needed for interoperability. 
 app, its servers' private interfaces, the pens' firmware or other projects' code is included.
 
 ## Consequences
-Both kinds of pens are managed in one window and one CLI, and titles cannot cross over. Titles have
-no covers or official categories; Otter derives a rough category from the file name.
+Both kinds of pens are managed in one window and one CLI, and titles cannot cross over. Both
+stores share the same cards, grids and search. About three quarters of the catalog gets a cover;
+categories are derived from file names.

@@ -118,6 +118,8 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) -> Palette {
     style.spacing.item_spacing = egui::vec2(10.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 6.0);
     style.spacing.window_margin = Margin::same(14);
+    // Text in cards and buttons is not selectable, so clicks reach the card around it.
+    style.interaction.selectable_labels = false;
     ctx.set_style(style);
     p
 }

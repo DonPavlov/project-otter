@@ -108,7 +108,7 @@ The warning sign at the top right of the window turns red when something failed.
 After the first failure Otter asks once whether to send such reports automatically; change it any time under Device & Updates. Nothing is sent without that consent or a click on **Send report**. Builds can point reports elsewhere with `SENTRY_DSN` (empty turns sending off).
 
 ## Architecture
-Design notes live in [docs/adr/](docs/adr/README.md).
+Design notes live in [docs/adr/](docs/adr/README.md); plans in [docs/ROADMAP.md](docs/ROADMAP.md).
 
 The pen support was reverse engineered with AI agents, by reading the pens' own files (read-only,
 after a verified backup), the publishers' public download lists, and for interoperability only

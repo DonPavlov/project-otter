@@ -1,6 +1,7 @@
 //! GUI for tiptoi pens: pen picker, My pen, tiptoi catalog, Device & Backups.
 //! All network and USB I/O runs off-thread and reports through `ProgressEvent` + `Msg`.
 
+use super::covers::{self, Covers};
 use super::theme::{Palette, card_frame, pill, primary_button};
 use crate::pen::human;
 use crate::progress::{ChannelSink, Phase, ProgressEvent, ProgressSink};
@@ -46,6 +47,7 @@ enum Msg {
     Pens(Vec<TiptoiPen>),
     Titles(PathBuf, Vec<Installed>, Vec<(PathBuf, u64)>),
     Catalog(Result<Catalog, String>),
+    Articles(tiptoi::Articles),
     Progress(ProgressEvent),
     Done(Result<String, String>),
 }
@@ -106,10 +108,16 @@ pub struct TiptoiUi {
     pub tab: TipTab,
     pub pens: Vec<TiptoiPen>,
     pub selected: Option<String>,
+    /// Started with `--pen <folder>`: only this pen is used.
+    pinned: Option<PathBuf>,
     titles: Vec<Installed>,
     junk: Vec<(PathBuf, u64)>,
     titles_for: Option<PathBuf>,
     catalog: Option<Catalog>,
+    articles: Option<tiptoi::Articles>,
+    pub grid_view: bool,
+    /// Until when the "Update all" button blinks (after a click on the updates badge).
+    flash_update: Option<Instant>,
     catalog_error: Option<String>,
     catalog_loading: bool,
     polling: bool,
@@ -148,10 +156,14 @@ impl TiptoiUi {
             tab: TipTab::MyPen,
             pens: Vec::new(),
             selected,
+            pinned: None,
             titles: Vec::new(),
             junk: Vec::new(),
             titles_for: None,
             catalog: None,
+            articles: None,
+            grid_view: true,
+            flash_update: None,
             catalog_error: None,
             catalog_loading: false,
             polling: false,
@@ -230,12 +242,26 @@ impl TiptoiUi {
     pub fn load_catalog(&mut self, refresh: bool) {
         self.catalog_loading = true;
         self.spawn(move |tx| {
-            let cat_res = Self::rt().block_on(async {
-                let c = crate::api::Client::new(1).map_err(|e| format!("{e:#}"))?.http;
-                tiptoi::load_catalog(&c, refresh).await.map_err(|e| format!("{e:#}"))
+            let (cat_res, articles) = Self::rt().block_on(async {
+                let c = match crate::api::Client::new(1) {
+                    Ok(c) => c.http,
+                    Err(e) => return (Err(format!("{e:#}")), None),
+                };
+                let cat = tiptoi::load_catalog(&c, refresh).await.map_err(|e| format!("{e:#}"));
+                // Only for covers; the catalog works without it.
+                let art = tiptoi::load_articles(&c, refresh).await.ok();
+                (cat, art)
             });
             let _ = tx.send(Msg::Catalog(cat_res));
+            if let Some(a) = articles {
+                let _ = tx.send(Msg::Articles(a));
+            }
         });
+    }
+
+    pub fn pin(&mut self, root: PathBuf) {
+        self.selected = Some(root.display().to_string());
+        self.pinned = Some(root);
     }
 
     pub fn poll_pens(&mut self) {
@@ -244,8 +270,13 @@ impl TiptoiUi {
         }
         self.polling = true;
         self.last_poll = Some(Instant::now());
-        self.spawn(|tx| {
-            let _ = tx.send(Msg::Pens(TiptoiPen::detect_all()));
+        let pinned = self.pinned.clone();
+        self.spawn(move |tx| {
+            let pens = match &pinned {
+                Some(root) => TiptoiPen::open(root.clone()).into_iter().collect(),
+                None => TiptoiPen::detect_all(),
+            };
+            let _ = tx.send(Msg::Pens(pens));
         });
     }
 
@@ -304,7 +335,11 @@ impl TiptoiUi {
                         pen.put_verified(&cached, &p.file_name(), sink.as_ref(), t, None)?;
                         sink.finish(t, true, format!("{} installed", p.name));
                     }
-                    Ok(format!("{} title(s) installed", list.len()))
+                    let verb = if label.starts_with("Updating") { "updated" } else { "installed" };
+                    Ok(match list.len() {
+                        1 => format!("{} {verb}", list[0].name.replace('_', " ")),
+                        n => format!("{n} titles {verb}"),
+                    })
                 }),
                 Job::Import(files) => {
                     let mut n = 0usize;
@@ -386,6 +421,7 @@ impl TiptoiUi {
                         self.titles_for = Some(root);
                     }
                 }
+                Msg::Articles(a) => self.articles = Some(a),
                 Msg::Catalog(r) => {
                     self.catalog_loading = false;
                     match r {
@@ -519,7 +555,7 @@ impl TiptoiUi {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if tab == TipTab::MyPen && upd > 0 {
-                                pill(ui, &format!("{upd} update"), p.warn, p.warn_soft);
+                                pill(ui, &if upd == 1 { "1 Update".into() } else { format!("{upd} Updates") }, p.warn, p.warn_soft);
                             } else if let Some(b) = &badge {
                                 let (fg, bg) = if warn_hl {
                                     (p.warn, p.warn_soft)
@@ -535,6 +571,9 @@ impl TiptoiUi {
                 .interact(egui::Sense::click());
             if resp.clicked() {
                 self.tab = tab;
+                if tab == TipTab::MyPen && upd > 0 {
+                    self.flash_update = Some(Instant::now() + Duration::from_millis(2400));
+                }
             }
         }
 
@@ -563,10 +602,11 @@ impl TiptoiUi {
                             let used = total.saturating_sub(free);
                             let frac = if total > 0 { used as f32 / total as f32 } else { 0.0 };
                             ui.add_space(4.0);
-                            ui.add(
-                                egui::ProgressBar::new(frac)
-                                    .desired_height(6.0)
-                                    .text(format!("{} free", human(free))),
+                            ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
+                            ui.label(
+                                egui::RichText::new(format!("{} free of {}", human(free), human(total)))
+                                    .size(11.5)
+                                    .color(p.muted),
                             );
                         }
                     } else {
@@ -585,7 +625,7 @@ impl TiptoiUi {
 
     // ------------------------------------------------------------ content
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Palette, covers: &mut Covers) {
         if let Some((ok, msg, at)) = self.banner.clone()
             && at.elapsed() < Duration::from_secs(12)
         {
@@ -608,8 +648,8 @@ impl TiptoiUi {
             ui.add_space(10.0);
         }
         match self.tab {
-            TipTab::MyPen => self.my_pen(ui, p),
-            TipTab::Catalog => self.catalog_view(ui, p),
+            TipTab::MyPen => self.my_pen(ui, p, covers),
+            TipTab::Catalog => self.catalog_view(ui, p, covers),
             TipTab::Backups => self.backups(ui, p),
         }
     }
@@ -679,7 +719,7 @@ impl TiptoiUi {
         true
     }
 
-    fn my_pen(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn my_pen(&mut self, ui: &mut egui::Ui, p: &Palette, covers: &mut Covers) {
         if self.no_pen(ui, p) {
             return;
         }
@@ -741,12 +781,20 @@ impl TiptoiUi {
                     {
                         clean_now = true;
                     }
-                    if !outdated.is_empty()
-                        && ui
-                            .add_enabled(!busy, primary_button(p, &format!("Update all ({})", outdated.len())))
-                            .clicked()
-                    {
-                        self.start("Updating titles", Job::Install(outdated.clone()));
+                    if !outdated.is_empty() {
+                        // Blinks for a moment after a click on the "Updates" badge.
+                        let now = Instant::now();
+                        let mut btn = primary_button(p, &format!("Update all ({})", outdated.len()));
+                        if let Some(until) = self.flash_update.filter(|u| now < *u) {
+                            ui.ctx().request_repaint_after(Duration::from_millis(60));
+                            if ((until - now).as_millis() / 300).is_multiple_of(2) {
+                                btn = btn.fill(p.warn).stroke(egui::Stroke::new(2.0_f32, p.text));
+                            }
+                        }
+                        if ui.add_enabled(!busy, btn).clicked() {
+                            self.flash_update = None;
+                            self.start("Updating titles", Job::Install(outdated.clone()));
+                        }
                     }
                 });
             });
@@ -766,86 +814,76 @@ impl TiptoiUi {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.pen_query)
-                    .hint_text("Filter installed titles")
-                    .desired_width(240.0),
+                    .hint_text("Search titles on the pen")
+                    .desired_width(280.0),
             );
             if !self.pen_query.is_empty() && ui.small_button("Clear").clicked() {
                 self.pen_query.clear();
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(if self.grid_view { "List" } else { "Grid" }).clicked() {
+                    self.grid_view = !self.grid_view;
+                }
+            });
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
         let pq = self.pen_query.to_lowercase();
-        let mut action: Option<(String, Option<Product>)> = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for t in &self.titles {
-                if !pq.is_empty() && !t.file.to_lowercase().contains(&pq) {
-                    continue;
+        let cat = self.catalog.clone();
+        let items: Vec<(Installed, Option<Product>)> = self
+            .titles
+            .iter()
+            .filter(|t| crate::search::matches(&pq, t.stem()))
+            .map(|t| (t.clone(), cat.as_ref().and_then(|c| c.match_installed(t)).cloned()))
+            .collect();
+        let mut act: Option<Act> = None;
+        let confirm = &mut self.confirm_delete;
+        let articles = self.articles.as_ref();
+        let mut title_ui = |ui: &mut egui::Ui, (t, known): &(Installed, Option<Product>), card_w: Option<f32>| {
+            let name = known.as_ref().map(|k| k.name.as_str()).unwrap_or(t.stem());
+            let key = cover_key(articles, covers, name);
+            let outdated = title_outdated(t, cat.as_ref());
+            let sub = format!("{} · {}", category_label(t, known.as_ref()), human(t.size));
+            let mut buttons = |ui: &mut egui::Ui| {
+                if let Some(a) = title_buttons(ui, p, t, known.as_ref(), outdated, busy, confirm) {
+                    act = Some(a);
                 }
-                let known = self.catalog.as_ref().and_then(|c| c.match_installed(t));
-                let cat_label = known
-                    .map(|pr| pr.category())
-                    .unwrap_or_else(|| tiptoi::category_of(t.stem()));
-                card_frame(p).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(t.stem()).strong().size(15.0));
-                                pill(ui, cat_label, p.muted, p.surface_alt);
-                            });
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{}   id {}   version {}",
-                                    human(t.size),
-                                    t.id().map(|i| i.to_string()).unwrap_or_else(|| "?".into()),
-                                    t.date().unwrap_or("?")
-                                ))
-                                .color(p.muted)
-                                .size(12.0),
-                            );
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if self.confirm_delete.as_deref() == Some(&t.file) {
-                                if ui.add(egui::Button::new(egui::RichText::new("Really delete").color(p.danger))).clicked() {
-                                    action = Some((t.file.clone(), None));
-                                }
-                                if ui.button("Cancel").clicked() {
-                                    self.confirm_delete = None;
-                                }
-                            } else {
-                                if ui.add_enabled(!busy, egui::Button::new("Remove")).clicked() {
-                                    self.confirm_delete = Some(t.file.clone());
-                                }
-                                match (known, self.catalog.as_ref()) {
-                                    (Some(pr), Some(c)) if t.outdated(c) => {
-                                        if ui.add_enabled(!busy, primary_button(p, "Update")).clicked() {
-                                            action = Some((String::new(), Some(pr.clone())));
-                                        }
-                                        pill(ui, &format!("new: {}", pr.version), p.warn, p.warn_soft);
-                                    }
-                                    (Some(_), _) => pill(ui, "up to date", p.success, p.success_soft),
-                                    (None, Some(_)) => pill(ui, "not in catalog", p.muted, p.surface_alt),
-                                    _ => {}
-                                }
-                            }
-                        });
-                    });
-                });
-                ui.add_space(6.0);
+            };
+            match card_w {
+                Some(w) => covers::card(ui, p, covers, &key, (&display_title(t), &sub), w, |ui| {
+                    status_pills(ui, p, t, known.as_ref(), outdated, cat.is_some());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| buttons(ui));
+                }),
+                None => covers::row(
+                    ui,
+                    p,
+                    covers,
+                    &key,
+                    &display_title(t),
+                    |ui| {
+                        ui.label(egui::RichText::new(&sub).size(11.5).color(p.muted));
+                        status_pills(ui, p, t, known.as_ref(), outdated, cat.is_some());
+                    },
+                    |ui| buttons(ui),
+                ),
             }
-        });
-        match action {
-            Some((f, None)) => {
+        };
+        if self.grid_view {
+            covers::grid(ui, &items, |ui, it, w| title_ui(ui, it, Some(w)));
+        } else {
+            covers::list(ui, &items, |ui, it| title_ui(ui, it, None));
+        }
+        match act {
+            Some(Act::Delete(f)) => {
                 self.confirm_delete = None;
                 self.start(&format!("Deleting {f}"), Job::Delete(f));
             }
-            Some((_, Some(pr))) => self.start(&format!("Updating {}", pr.name), Job::Install(vec![pr])),
+            Some(Act::Update(pr)) => self.start(&format!("Updating {}", pr.name), Job::Install(vec![pr])),
             None => {}
         }
     }
 
-    fn catalog_view(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn catalog_view(&mut self, ui: &mut egui::Ui, p: &Palette, covers: &mut Covers) {
         let Some(cat) = self.catalog.clone() else {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Loading tiptoi catalog…").color(p.muted));
@@ -892,6 +930,9 @@ impl TiptoiUi {
             if ui.button("Refresh").clicked() {
                 self.load_catalog(true);
             }
+            if ui.button(if self.grid_view { "List" } else { "Grid" }).clicked() {
+                self.grid_view = !self.grid_view;
+            }
             if self.catalog_loading {
                 ui.spinner();
             }
@@ -905,60 +946,72 @@ impl TiptoiUi {
         let active_pen = self.pen().cloned();
         let have_pen = active_pen.is_some();
         let supports_create = active_pen.as_ref().is_none_or(|x| x.log.rev.supports_create());
-        let matches: Vec<&Product> = cat.search(&self.query);
+        // (product, installed title if any, outdated)
+        let rows: Vec<(Product, bool, bool)> = cat
+            .search(&self.query)
+            .into_iter()
+            .filter(|pr| self.category == "All" || pr.category() == self.category)
+            .filter_map(|pr| {
+                let on = self.titles.iter().find(|t| cat.match_installed(t).is_some_and(|m| m.name == pr.name));
+                let outdated = on.is_some_and(|t| t.date().is_some_and(|d| d < pr.version.as_str()));
+                let keep = match self.filter {
+                    Filter::All => true,
+                    Filter::NotOnPen => on.is_none(),
+                    Filter::OnPen => on.is_some(),
+                    Filter::Updates => outdated,
+                };
+                keep.then(|| (pr.clone(), on.is_some(), outdated))
+            })
+            .collect();
+        ui.label(egui::RichText::new(format!("{} title(s)", rows.len())).size(11.5).color(p.muted));
+        ui.add_space(4.0);
         let mut install = None;
-
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for pr in matches {
-                let c_label = pr.category();
-                if self.category != "All" && c_label != self.category {
-                    continue;
+        let articles = self.articles.as_ref();
+        let mut product_ui = |ui: &mut egui::Ui, (pr, on, outdated): &(Product, bool, bool), card_w: Option<f32>| {
+            let key = cover_key(articles, covers, &pr.name);
+            let title = pr.name.replace('_', " ");
+            let sub = format!("{} · {}", pr.category(), pretty_date(&pr.version));
+            let pills = |ui: &mut egui::Ui| {
+                if *on && !*outdated {
+                    pill(ui, "On pen", p.success, p.success_soft);
                 }
-                let on = self.titles.iter().find(|t| {
-                    cat.match_installed(t).is_some_and(|m| m.name == pr.name)
-                });
-                let is_outdated = on.is_some_and(|t| t.date().is_some_and(|d| d < pr.version.as_str()));
-                match (self.filter, on.is_some(), is_outdated) {
-                    (Filter::NotOnPen, true, _) => continue,
-                    (Filter::OnPen, false, _) => continue,
-                    (Filter::Updates, _, false) => continue,
-                    _ => {}
+                if pr.is_create() && !supports_create {
+                    pill(ui, "Needs CREATE pen", p.warn, p.warn_soft);
                 }
-                card_frame(p).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(&pr.name).strong());
-                                pill(ui, c_label, p.muted, p.surface_alt);
-                                if pr.is_create() && !supports_create {
-                                    pill(ui, "Needs CREATE mic pen", p.warn, p.warn_soft);
-                                }
-                            });
-                            ui.label(
-                                egui::RichText::new(format!("id {}   {}", pr.id, pr.version))
-                                    .size(12.0)
-                                    .color(p.muted),
-                            );
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match on {
-                            Some(_) if !is_outdated => pill(ui, "on pen", p.success, p.success_soft),
-                            Some(_) => {
-                                if ui.add_enabled(!busy, primary_button(p, "Update")).clicked() {
-                                    install = Some(pr.clone());
-                                }
-                            }
-                            None => {
-                                if ui.add_enabled(!busy && have_pen, primary_button(p, "Install")).clicked() {
-                                    install = Some(pr.clone());
-                                }
-                            }
-                        });
-                    });
-                });
-                ui.add_space(4.0);
+            };
+            let mut buttons = |ui: &mut egui::Ui| {
+                if *outdated {
+                    if ui.add_enabled(!busy, primary_button(p, "Update")).clicked() {
+                        install = Some(pr.clone());
+                    }
+                } else if !*on && ui.add_enabled(!busy && have_pen, primary_button(p, "Install")).clicked() {
+                    install = Some(pr.clone());
+                }
+            };
+            match card_w {
+                Some(w) => covers::card(ui, p, covers, &key, (&title, &sub), w, |ui| {
+                    pills(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| buttons(ui));
+                }),
+                None => covers::row(
+                    ui,
+                    p,
+                    covers,
+                    &key,
+                    &title,
+                    |ui| {
+                        ui.label(egui::RichText::new(&sub).size(11.5).color(p.muted));
+                        pills(ui);
+                    },
+                    |ui| buttons(ui),
+                ),
             }
-        });
+        };
+        if self.grid_view {
+            covers::grid(ui, &rows, |ui, it, w| product_ui(ui, it, Some(w)));
+        } else {
+            covers::list(ui, &rows, |ui, it| product_ui(ui, it, None));
+        }
         if let Some(pr) = install {
             self.start(&format!("Installing {}", pr.name), Job::Install(vec![pr]));
         }
@@ -1154,4 +1207,77 @@ fn open_path(p: &std::path::Path) {
     #[cfg(windows)]
     let cmd = "explorer";
     let _ = std::process::Command::new(cmd).arg(p).spawn();
+}
+
+enum Act {
+    Delete(String),
+    Update(Product),
+}
+
+fn display_title(t: &Installed) -> String {
+    t.stem().replace('_', " ")
+}
+
+fn category_label(t: &Installed, known: Option<&Product>) -> &'static str {
+    known.map(|k| k.category()).unwrap_or_else(|| tiptoi::category_of(t.stem()))
+}
+
+fn title_outdated(t: &Installed, cat: Option<&Catalog>) -> bool {
+    cat.is_some_and(|c| t.outdated(c))
+}
+
+/// "2015-03-27" from the yyyymmdd version date.
+fn pretty_date(d: &str) -> String {
+    if d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{}-{}-{}", &d[..4], &d[4..6], &d[6..])
+    } else {
+        d.to_string()
+    }
+}
+
+fn status_pills(ui: &mut egui::Ui, p: &Palette, t: &Installed, known: Option<&Product>, outdated: bool, have_cat: bool) {
+    if let Some(d) = t.date() {
+        pill(ui, &pretty_date(d), p.muted, p.surface_alt);
+    }
+    match known {
+        Some(k) if outdated => pill(ui, &format!("New: {}", pretty_date(&k.version)), p.warn, p.warn_soft),
+        Some(_) => pill(ui, "Up to date", p.success, p.success_soft),
+        None if have_cat => pill(ui, "Not in catalog", p.muted, p.surface_alt),
+        None => {}
+    }
+}
+
+/// Remove (with confirmation) and, for outdated titles, Update. Right-to-left layouts.
+fn title_buttons(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    t: &Installed,
+    known: Option<&Product>,
+    outdated: bool,
+    busy: bool,
+    confirm: &mut Option<String>,
+) -> Option<Act> {
+    let mut act = None;
+    ui.add_enabled_ui(!busy, |ui| {
+        if super::delete_buttons(ui, p, confirm, &t.file) {
+            act = Some(Act::Delete(t.file.clone()));
+        }
+        if let (Some(k), true) = (known, outdated)
+            && confirm.as_deref() != Some(t.file.as_str())
+            && ui.add(primary_button(p, "Update")).clicked()
+        {
+            act = Some(Act::Update(k.clone()));
+        }
+    });
+    act
+}
+
+/// Cover key for a title, requested once; empty (placeholder tile) without an article number.
+fn cover_key(articles: Option<&tiptoi::Articles>, covers: &mut Covers, name: &str) -> String {
+    let Some(art) = articles.and_then(|a| a.for_title(name)) else {
+        return String::new();
+    };
+    let key = format!("tiptoi-{art}");
+    covers.request(&key, None, Some(tiptoi::cover_url(art)));
+    key
 }

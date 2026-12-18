@@ -12,8 +12,16 @@ All notable changes to Project Otter. Versions follow [semantic versioning](http
 - All connected pens, of both kinds, are listed together in the sidebar. A pen you plug in is selected by itself.
 - The same commands on the command line: `otter tiptoi ...`.
 
+- tiptoi titles show their cover pictures.
+
 ### Changed
 - Transfers of both kinds of pens show in one bar at the bottom, whichever store you are looking at.
+- Bigger, sharper covers. Both stores use the same cards, and the catalogs can be shown as a grid too (**Grid** / **List**).
+- Search ignores umlauts and word order: *märchen*, *maerchen* and *Marchen* find the same titles.
+- Clicking **Updates** next to My pen jumps to **Update all** and makes it blink.
+
+### Fixed
+- Clicking on the text of a card or menu entry works again (it used to select the text instead).
 
 ## 0.2.8 (2026-12-11)
 

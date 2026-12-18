@@ -87,17 +87,14 @@ pub async fn build(api: &Client, refresh: bool, with_kondoo: bool) -> Result<Vec
 }
 
 pub fn matches(e: &Entry, q: &str) -> bool {
-    let q = q.to_lowercase();
-    e.mid.contains(&q)
-        || e.title.to_lowercase().contains(&q)
-        || e.publisher.to_lowercase().contains(&q)
-        || e.kondoo
-            .as_ref()
-            .map(|k| k.title.to_lowercase().contains(&q))
-            .unwrap_or(false)
-        || e.tessloff
-            .as_ref()
-            .and_then(|(m, _)| m.isbn.as_ref())
-            .map(|i| i.contains(&q))
-            .unwrap_or(false)
+    let mut hay = format!("{} {} {}", e.mid, e.title, e.publisher);
+    if let Some(k) = &e.kondoo {
+        hay.push(' ');
+        hay.push_str(&k.title);
+    }
+    if let Some(isbn) = e.tessloff.as_ref().and_then(|(m, _)| m.isbn.as_ref()) {
+        hay.push(' ');
+        hay.push_str(isbn);
+    }
+    crate::search::matches(q, &hay)
 }

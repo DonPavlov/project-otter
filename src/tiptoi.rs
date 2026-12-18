@@ -7,6 +7,7 @@
 //! offset `0x14`, and `Items._version` equals the `YYYYMMDD` date in the header at `0x20`.
 
 use crate::checksum;
+use crate::search::fold;
 use crate::progress::{Phase, ProgressSink, TaskId};
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
@@ -19,6 +20,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const CATALOG_URL: &str = "https://cdn.ravensburger.de/db/tiptoi.csv";
+/// Public audio-files service page; only read for article numbers (covers).
+pub const PORTAL_URL: &str = "https://service.ravensburger.de/tiptoi%C2%AE/tiptoi%C2%AE_Audiodateien";
+pub const COVER_URL: &str = "https://ravensburger.cloud/images/produktseiten/520x445";
 
 const MAX_FIRMWARE_BYTES: u64 = 64 * 1024 * 1024;
 const PROTECTED_STEMS: [&str; 3] = ["system", "songs", "stories"];
@@ -116,16 +120,11 @@ impl Catalog {
         inst.id().and_then(|id| self.by_unique_id(id))
     }
 
-    /// Titles whose name contains every word of `text` (umlauts may be typed either way).
+    /// Titles whose name contains every word of `text` (umlauts may be typed any way).
     pub fn search(&self, text: &str) -> Vec<&Product> {
-        let q = fold(text);
-        let words: Vec<&str> = q.split_whitespace().collect();
         self.products
             .iter()
-            .filter(|p| {
-                let h = haystack(&p.name);
-                words.iter().all(|w| h.contains(w))
-            })
+            .filter(|p| crate::search::matches(text, &haystack(&p.name)))
             .collect()
     }
 }
@@ -153,30 +152,137 @@ pub fn category_of(name: &str) -> &'static str {
     }
 }
 
-/// Lower case, German umlauts spelled out (as in catalog file names), other marks to spaces.
-fn fold(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars().flat_map(char::to_lowercase) {
-        match c {
-            'ä' => out.push_str("ae"),
-            'ö' => out.push_str("oe"),
-            'ü' => out.push_str("ue"),
-            'ß' => out.push_str("ss"),
-            c if c.is_alphanumeric() => out.push(c),
-            _ => out.push(' '),
+/// What a query is matched against: folded words, the same run together, and the
+/// spelled-out series for "WWW" titles.
+fn haystack(name: &str) -> String {
+    let f = fold(name);
+    let compact: String = f.split_whitespace().collect();
+    if compact.starts_with("www") {
+        format!("{f} {compact} wieso weshalb warum")
+    } else {
+        format!("{f} {compact}")
+    }
+}
+
+/// Words that tell titles apart: no brand, filler or article numbers.
+fn title_words(name: &str) -> Vec<String> {
+    const SKIP: [&str; 21] = [
+        "tiptoi", "audiodatei", "audiodateien", "und", "rl", "der", "die", "das", "mit", "im", "in",
+        "des", "dem", "den", "ein", "eine", "am", "zum", "zur", "auf", "set",
+    ];
+    let mut w: Vec<String> = fold(name)
+        .split_whitespace()
+        .filter(|x| !SKIP.contains(x) && !(x.len() == 5 && x.bytes().all(|b| b.is_ascii_digit())))
+        .map(str::to_string)
+        .collect();
+    if w.first().is_some_and(|x| x == "www") {
+        w.splice(0..1, ["wieso", "weshalb", "warum"].map(String::from));
+    }
+    w
+}
+
+/// Same word, or a short inflection of it ("puzzle"/"puzzles").
+fn word_close(a: &str, b: &str) -> bool {
+    let (s, l) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    s == l
+        || (s.len() >= 5
+            && l.starts_with(s)
+            && l.len() - s.len() <= 2
+            && l[s.len()..].bytes().all(|b| b.is_ascii_alphabetic()))
+}
+
+/// Article numbers by title, read from the public audio-files service page; used for covers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Articles {
+    entries: Vec<(Vec<String>, String)>,
+}
+
+impl Articles {
+    /// The article for a catalog title: same words, or the page title with the fewest extra
+    /// words that contains them all. Ambiguous matches give none (no cover beats a wrong one).
+    pub fn for_title(&self, name: &str) -> Option<&str> {
+        let want = title_words(name);
+        if want.is_empty() {
+            return None;
+        }
+        if let Some((_, a)) = self.entries.iter().find(|(w, _)| *w == want) {
+            return Some(a);
+        }
+        let mut best: Option<(usize, &str)> = None;
+        let mut tie = false;
+        for (words, art) in &self.entries {
+            if !want.iter().all(|x| words.iter().any(|y| word_close(x, y))) {
+                continue;
+            }
+            let extra = words.len().saturating_sub(want.len());
+            match best {
+                Some((e, a)) if e == extra && a != art => tie = true,
+                Some((e, _)) if e <= extra => {}
+                _ => {
+                    best = Some((extra, art));
+                    tie = false;
+                }
+            }
+        }
+        if tie { None } else { best.map(|(_, a)| a) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Links on the service page end in `<title>_<5-digit article>`.
+pub fn parse_articles(html: &str) -> Articles {
+    let mut out = Articles::default();
+    for chunk in html.split("href=\"").skip(1) {
+        let link = chunk.split('"').next().unwrap_or("");
+        if !link.contains("Audiodateien/") {
+            continue;
+        }
+        let last = percent_decode(link.trim_end_matches('/').rsplit('/').next().unwrap_or(""));
+        let Some((title, art)) = last.rsplit_once('_') else {
+            continue;
+        };
+        if art.len() != 5 || !art.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let words = title_words(title);
+        if !words.is_empty() && !out.entries.iter().any(|(w, _)| *w == words) {
+            out.entries.push((words, art.to_string()));
         }
     }
     out
 }
 
-/// What a query is matched against: the folded name, plus the spelled-out series for "WWW" titles.
-fn haystack(name: &str) -> String {
-    let f = fold(name);
-    if f.starts_with("www") {
-        format!("{f} wieso weshalb warum")
-    } else {
-        f
+pub async fn load_articles(client: &reqwest::Client, refresh: bool) -> Result<Articles> {
+    let url = std::env::var("OTTER_TIPTOI_PORTAL_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| PORTAL_URL.to_string());
+    if !catalog_url_allowed(&url) {
+        bail!("refusing non-https URL: {url}");
     }
+    crate::netcache::daily("tiptoi-articles", refresh, || async {
+        let r = client
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(30))
+            .send()
+            .await?;
+        if !r.status().is_success() {
+            bail!("service page: HTTP {}", r.status());
+        }
+        let a = parse_articles(&r.text().await?);
+        if a.len() == 0 {
+            bail!("service page lists no titles");
+        }
+        Ok(a)
+    })
+    .await
+}
+
+pub fn cover_url(article: &str) -> String {
+    format!("{COVER_URL}/{article}.jpg")
 }
 
 pub fn is_safe_name(n: &str) -> bool {
@@ -252,7 +358,8 @@ fn catalog_url_allowed(url: &str) -> bool {
     if url.starts_with("https://") {
         return true;
     }
-    let test_override = std::env::var_os("OTTER_TIPTOI_CATALOG_URL").is_some();
+    let test_override = std::env::var_os("OTTER_TIPTOI_CATALOG_URL").is_some()
+        || std::env::var_os("OTTER_TIPTOI_PORTAL_URL").is_some();
     test_override && (url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:"))
 }
 
@@ -1716,6 +1823,27 @@ Items._id,Items._version,Items._url,Items._fileName\r\n\
         // Umlaut + alias search ("wieso bauernhof" -> "WWW Bauernhof").
         assert_eq!(c.search("wieso bauernhof")[0].name, "WWW Bauernhof");
         assert_eq!(c.search("dinosaurier")[0].name, "WissenQuizzenDinosaurier");
+    }
+
+    #[test]
+    fn article_numbers_for_covers() {
+        let html = concat!(
+            r#"<a href="https://x/tiptoi%C2%AE_Audiodateien/Audiodateien_Puzzle">Puzzle</a>"#,
+            r#"<a href="https://x/tiptoi%C2%AE_Audiodateien/P/tiptoi%C2%AE_Audiodatei_Puzzle_Im_Einsatz_00130">x</a>"#,
+            r#"<a href="https://x/tiptoi%C2%AE_Audiodateien/W/tiptoi%C2%AE_Wieso?_Weshalb?_Warum?_Auf_dem_Bauernhof_00562">x</a>"#,
+            r#"<a href="https://x/tiptoi%C2%AE_Audiodateien/L/tiptoi%C2%AE_Lern_mit_mir!_Mathe_1._Klasse_41803_und_00222">x</a>"#,
+            r#"<a href="https://x/tiptoi%C2%AE_Audiodateien/Q/Wissen_und_Quizzen:_Die_Musikinstrumente_00111">x</a>"#,
+            r#"<a href="https://x/tiptoi%C2%AE_Audiodateien/G/Abenteuer_Gro%C3%9Fwerden:_Liv_00333">x</a>"#,
+        );
+        let a = parse_articles(html);
+        assert_eq!(a.len(), 5);
+        assert_eq!(a.for_title("Puzzle Einsatz"), Some("00130"));
+        assert_eq!(a.for_title("WWW Bauernhof"), Some("00562"));
+        assert_eq!(a.for_title("Lern_mit_mir_Mathe_Klasse_1_RL"), Some("00222"));
+        assert_eq!(a.for_title("Lern mit mir - Mathe - Klasse 2"), None);
+        assert_eq!(a.for_title("WissenQuizzen1"), None);
+        assert_eq!(a.for_title("Abenteuer_Grosswerden_Liv"), Some("00333"));
+        assert_eq!(cover_url("00130"), format!("{COVER_URL}/00130.jpg"));
     }
 
     #[test]

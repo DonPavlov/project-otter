@@ -13,6 +13,7 @@ mod pen;
 mod progress;
 mod recordings;
 mod report;
+mod search;
 mod sync;
 mod tiptoi;
 mod tiptoi_cli;

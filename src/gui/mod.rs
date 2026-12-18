@@ -1,3 +1,4 @@
+mod covers;
 mod theme;
 mod tiptoi;
 mod worker;
@@ -8,7 +9,7 @@ use crate::progress::{LogLevel, Phase, ProgressEvent, TaskId};
 use crate::sync::FullPlan;
 use crate::updater::{APP_VERSION, AppConfig, UpdateInfo};
 use eframe::egui;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -369,8 +370,7 @@ struct OtterApp {
     banner: Option<(bool, String, Instant)>,
     verify_rows: Vec<(String, String, String)>,
 
-    covers: HashMap<String, egui::TextureHandle>,
-    covers_requested: HashSet<String>,
+    covers: covers::Covers,
     logo_tex: Option<egui::TextureHandle>,
 
     app_update: Option<UpdateInfo>,
@@ -408,9 +408,13 @@ impl OtterApp {
             cfg.tiptoi_pen.clone()
         };
         let mut tip = tiptoi::TiptoiUi::new(tip_wake, tip_selected, cfg.tiptoi_backup_dir.clone());
+        if initial_is_tiptoi && let Some(root) = initial_pen.clone() {
+            tip.pin(root);
+        }
         tip.poll_pens();
         let tiptoi_mode = initial_is_tiptoi || cfg.store == "tiptoi";
         let worker = Worker::spawn(&cfg, wake);
+        let cover_store = covers::Covers::new(worker.cmd_tx.clone());
 
         let bookii_init = if initial_is_tiptoi { None } else { initial_pen.clone() };
         let _ = worker.cmd_tx.send(Command::ScanPen(bookii_init.clone()));
@@ -476,8 +480,7 @@ impl OtterApp {
             rec: RecUi::default(),
             banner: None,
             verify_rows: vec![],
-            covers: HashMap::new(),
-            covers_requested: HashSet::new(),
+            covers: cover_store,
             logo_tex,
             app_update: None,
             app_update_status: None,
@@ -558,23 +561,6 @@ impl OtterApp {
 
     fn has_active_tasks(&self) -> bool {
         self.transfer_in_flight || self.tasks.values().any(|t| t.finished.is_none())
-    }
-
-    fn request_cover(&mut self, key: &str, local_path: Option<PathBuf>, url: Option<String>) {
-        if self.covers.contains_key(key) || self.covers_requested.contains(key) {
-            return;
-        }
-        // Without a source, only a cover cached earlier (from the pen or the
-        // server) can be shown, e.g. for Kondoo books.
-        if local_path.is_none() && url.is_none() && !worker::cover_cache_path(key).is_file() {
-            return;
-        }
-        self.covers_requested.insert(key.to_string());
-        let _ = self.worker.cmd_tx.send(Command::LoadCover {
-            key: key.to_string(),
-            local_path,
-            url,
-        });
     }
 
     fn trigger_check_updates(&mut self, auto_run: bool) {
@@ -812,10 +798,7 @@ impl OtterApp {
                     self.verify_rows = rows;
                 }
                 WorkerMsg::CoverReady { key, rgba, size } => {
-                    let img = egui::ColorImage::from_rgba_unmultiplied(size, &rgba);
-                    let tex =
-                        ctx.load_texture(format!("cover_{key}"), img, egui::TextureOptions::LINEAR);
-                    self.covers.insert(key, tex);
+                    self.covers.ready(ctx, key, &rgba, size);
                 }
                 WorkerMsg::AppUpdateChecked(res) => match res {
                     Ok(info) => {
@@ -1212,7 +1195,9 @@ impl eframe::App for OtterApp {
             .show(ctx, |ui| {
                 self.render_top_strip(ui, &p);
                 if self.tiptoi_mode {
-                    self.tip.ui(ui, &p);
+                    self.tip.grid_view = self.grid_view;
+                    self.tip.ui(ui, &p, &mut self.covers);
+                    self.grid_view = self.tip.grid_view;
                     return;
                 }
                 if let Some((ok, msg, at)) = &self.banner.clone()
@@ -2678,13 +2663,13 @@ impl OtterApp {
                 let kind = b.meta.get("Type").map(|s| s.as_str()).unwrap_or("Buch");
                 let type_ok = self.pen_type_filter == "All"
                     || kind.eq_ignore_ascii_case(&self.pen_type_filter);
-                let q_ok = q.is_empty()
-                    || b.mid.contains(&q)
-                    || b.title().to_lowercase().contains(&q)
-                    || b.meta
-                        .get("Publisher")
-                        .map(|s| s.to_lowercase().contains(&q))
-                        .unwrap_or(false);
+                let hay = format!(
+                    "{} {} {}",
+                    b.mid,
+                    b.title(),
+                    b.meta.get("Publisher").map(|s| s.as_str()).unwrap_or("")
+                );
+                let q_ok = crate::search::matches(&q, &hay);
                 type_ok && q_ok
             })
             .cloned()
@@ -2692,46 +2677,26 @@ impl OtterApp {
 
         for b in &filtered {
             if b.has_png {
-                self.request_cover(&b.mid, Some(b.path("png")), None);
+                self.covers.request(&b.mid, Some(b.path("png")), None);
             }
         }
 
         let pen_root = pen.root.clone();
         let mut to_delete: Option<Book> = None;
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            if self.grid_view {
-                let spacing = 12.0;
-                let avail = (ui.available_width() - 8.0).max(300.0);
-                let cols = ((avail + spacing) / 310.0).floor().clamp(1.0, 4.0) as usize;
-                let card_w = ((avail - spacing * (cols as f32 - 1.0)) / cols as f32).floor();
-
-                for row in filtered.chunks(cols) {
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = spacing;
-                        for b in row {
-                            if self.render_pen_book_card(
-                                ui,
-                                p,
-                                b,
-                                update_mids.contains(&b.mid),
-                                card_w,
-                            ) {
-                                to_delete = Some(b.clone());
-                            }
-                        }
-                    });
-                    ui.add_space(spacing);
+        if self.grid_view {
+            covers::grid(ui, &filtered, |ui, b, card_w| {
+                if self.render_pen_book_card(ui, p, b, update_mids.contains(&b.mid), card_w) {
+                    to_delete = Some(b.clone());
                 }
-            } else {
-                for b in &filtered {
-                    if self.render_pen_book_row(ui, p, b, update_mids.contains(&b.mid)) {
-                        to_delete = Some(b.clone());
-                    }
-                    ui.add_space(6.0);
+            });
+        } else {
+            covers::list(ui, &filtered, |ui, b| {
+                if self.render_pen_book_row(ui, p, b, update_mids.contains(&b.mid)) {
+                    to_delete = Some(b.clone());
                 }
-            }
-        });
+            });
+        }
 
         if let Some(book) = to_delete {
             self.execute_delete_book(pen_root, book);
@@ -2747,91 +2712,24 @@ impl OtterApp {
         has_update: bool,
         card_w: f32,
     ) -> bool {
-        let mut confirmed_delete = false;
-        let card_h = 154.0;
-        let inner_w = (card_w - 28.0).max(160.0);
-        let cover_w = 64.0;
-        let text_w = (inner_w - cover_w - 12.0).max(90.0);
-
-        card_frame(p).show(ui, |ui| {
-            ui.allocate_ui_with_layout(
-                egui::vec2(inner_w, card_h - 28.0),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    // Top row: cover + properly wrapped title & publisher.
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(inner_w, 92.0),
-                        egui::Layout::left_to_right(egui::Align::TOP),
-                        |ui| {
-                            self.render_cover_box(ui, p, &b.mid, egui::vec2(cover_w, 86.0));
-                            ui.add_space(2.0);
-                            ui.allocate_ui_with_layout(
-                                egui::vec2(text_w, 90.0),
-                                egui::Layout::top_down(egui::Align::LEFT),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(b.title())
-                                                .strong()
-                                                .size(13.5)
-                                                .color(p.text),
-                                        )
-                                        .wrap(),
-                                    );
-                                    ui.add_space(2.0);
-                                    let pub_name = b
-                                        .meta
-                                        .get("Publisher")
-                                        .map(|s| s.as_str())
-                                        .unwrap_or("Unknown publisher");
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(pub_name).size(11.5).color(p.muted),
-                                        )
-                                        .wrap(),
-                                    );
-                                },
-                            );
-                        },
-                    );
-
-                    ui.add_space(6.0);
-                    // Bottom footer row: metadata pills on left, clean inline delete on right.
-                    ui.horizontal(|ui| {
-                        pill(ui, &b.mid, p.muted, p.surface_alt);
-                        if let Some(len) = b.kii_len {
-                            pill(ui, &human(len), p.muted, p.surface_alt);
-                        }
-                        if has_update {
-                            pill(ui, "Update", p.warn, p.warn_soft);
-                        } else if b.kii_len.is_none() || !b.has_png || !b.has_txt {
-                            pill(ui, "Missing files", p.warn, p.warn_soft);
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if self.confirm_delete_mid.as_deref() == Some(b.mid.as_str()) {
-                                if ui.small_button("No").clicked() {
-                                    self.confirm_delete_mid = None;
-                                }
-                                if ui
-                                    .small_button(
-                                        egui::RichText::new("Yes, Delete").color(p.danger).strong(),
-                                    )
-                                    .clicked()
-                                {
-                                    confirmed_delete = true;
-                                }
-                            } else if ui
-                                .small_button(egui::RichText::new("Delete").color(p.danger))
-                                .clicked()
-                            {
-                                self.confirm_delete_mid = Some(b.mid.clone());
-                            }
-                        });
-                    });
-                },
-            );
+        let mut confirmed = false;
+        let publisher = b.meta.get("Publisher").map(|s| s.as_str()).unwrap_or("Unknown publisher");
+        let confirm = &mut self.confirm_delete_mid;
+        covers::card(ui, p, &self.covers, &b.mid, (b.title(), publisher), card_w, |ui| {
+            pill(ui, &b.mid, p.muted, p.surface_alt);
+            if let Some(len) = b.kii_len {
+                pill(ui, &human(len), p.muted, p.surface_alt);
+            }
+            if has_update {
+                pill(ui, "Update", p.warn, p.warn_soft);
+            } else if b.kii_len.is_none() || !b.has_png || !b.has_txt {
+                pill(ui, "Missing files", p.warn, p.warn_soft);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                confirmed = delete_buttons(ui, p, confirm, &b.mid);
+            });
         });
-        confirmed_delete
+        confirmed
     }
 
     fn render_pen_book_row(
@@ -2841,79 +2739,34 @@ impl OtterApp {
         b: &Book,
         has_update: bool,
     ) -> bool {
-        let mut confirmed_delete = false;
-        card_frame(p)
-            .inner_margin(egui::Margin::symmetric(12, 8))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    self.render_cover_box(ui, p, &b.mid, egui::vec2(34.0, 44.0));
-                    ui.vertical(|ui| {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(b.title()).strong().color(p.text))
-                                .wrap(),
-                        );
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} · {} · v{}",
-                                b.mid,
-                                b.meta.get("Publisher").map(|s| s.as_str()).unwrap_or(""),
-                                b.version()
-                                    .map(|v| v.to_string())
-                                    .unwrap_or_else(|| "-".into())
-                            ))
-                            .size(11.5)
-                            .color(p.muted),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.confirm_delete_mid.as_deref() == Some(b.mid.as_str()) {
-                            if ui.small_button("No").clicked() {
-                                self.confirm_delete_mid = None;
-                            }
-                            if ui
-                                .small_button(
-                                    egui::RichText::new("Yes, Delete").color(p.danger).strong(),
-                                )
-                                .clicked()
-                            {
-                                confirmed_delete = true;
-                            }
-                        } else if ui
-                            .small_button(egui::RichText::new("Delete").color(p.danger))
-                            .clicked()
-                        {
-                            self.confirm_delete_mid = Some(b.mid.clone());
-                        }
-                        if let Some(len) = b.kii_len {
-                            ui.label(egui::RichText::new(human(len)).monospace().color(p.muted));
-                        }
-                        if has_update {
-                            pill(ui, "Update available", p.warn, p.warn_soft);
-                        }
-                    });
-                });
-            });
-        confirmed_delete
-    }
-
-    fn render_cover_box(&self, ui: &mut egui::Ui, p: &Palette, key: &str, size: egui::Vec2) {
-        if let Some(tex) = self.covers.get(key) {
-            ui.add(
-                egui::Image::new(tex)
-                    .fit_to_exact_size(size)
-                    .corner_radius(6.0),
-            );
-        } else {
-            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-            ui.painter().rect_filled(rect, 6.0, p.surface_alt);
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "BOOK",
-                egui::FontId::proportional((size.x * 0.22).clamp(9.0, 13.0)),
-                p.muted,
-            );
-        }
+        let mut confirmed = false;
+        let confirm = &mut self.confirm_delete_mid;
+        let detail = format!(
+            "{} · {} · v{}",
+            b.mid,
+            b.meta.get("Publisher").map(|s| s.as_str()).unwrap_or(""),
+            b.version().map(|v| v.to_string()).unwrap_or_else(|| "-".into())
+        );
+        covers::row(
+            ui,
+            p,
+            &self.covers,
+            &b.mid,
+            b.title(),
+            |ui| {
+                ui.label(egui::RichText::new(detail).size(11.5).color(p.muted));
+            },
+            |ui| {
+                confirmed = delete_buttons(ui, p, confirm, &b.mid);
+                if let Some(len) = b.kii_len {
+                    ui.label(egui::RichText::new(human(len)).monospace().color(p.muted));
+                }
+                if has_update {
+                    pill(ui, "Update available", p.warn, p.warn_soft);
+                }
+            },
+        );
+        confirmed
     }
 
     fn render_catalog(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -2924,6 +2777,9 @@ impl OtterApp {
             ui.heading(egui::RichText::new("Catalogs").size(22.0).strong());
             ui.label(egui::RichText::new("Enable or combine book catalogs below").color(p.muted));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(if self.grid_view { "List" } else { "Grid" }).clicked() {
+                    self.grid_view = !self.grid_view;
+                }
                 if ui
                     .add_enabled(!self.catalog_loading, egui::Button::new("Refresh Catalog"))
                     .clicked()
@@ -3096,103 +2952,73 @@ impl OtterApp {
         let busy = self.has_active_tasks();
         let prefer_kondoo_default = self.cat_show_kondoo && !self.cat_show_tessloff;
 
-        egui::ScrollArea::vertical().show_rows(ui, 76.0, filtered.len(), |ui, range| {
-            for e in &filtered[range] {
-                let url = e.tessloff.as_ref().map(|(m, _)| m.png_url());
-                self.request_cover(&e.mid, None, url);
-                let installed = on_pen.contains(&e.mid);
-                card_frame(p)
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            self.render_cover_box(ui, p, &e.mid, egui::vec2(38.0, 50.0));
-                            ui.vertical(|ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(&e.title)
-                                            .strong()
-                                            .size(13.5)
-                                            .color(p.text),
-                                    );
-                                    if installed {
-                                        pill(ui, "On Pen", p.success, p.success_soft);
-                                    }
-                                });
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(&e.mid)
-                                            .monospace()
-                                            .size(11.5)
-                                            .color(p.muted),
-                                    );
-                                    ui.label(egui::RichText::new("·").color(p.muted));
-                                    ui.label(
-                                        egui::RichText::new(&e.publisher).size(11.5).color(p.muted),
-                                    );
-                                    if !e.kind.is_empty() {
-                                        pill(ui, &e.kind, p.muted, p.surface_alt);
-                                    }
-                                    if let Some((_, v)) = &e.tessloff {
-                                        pill(
-                                            ui,
-                                            &format!("Tessloff v{v}"),
-                                            p.accent,
-                                            p.accent_soft,
-                                        );
-                                    }
-                                    if let Some(k) = &e.kondoo {
-                                        pill(
-                                            ui,
-                                            &format!("Kondoo ({})", human(k.zip_len)),
-                                            p.kondoo,
-                                            p.kondoo_soft,
-                                        );
-                                    }
-                                });
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let Some(root) = &pen_root else {
-                                        ui.label(
-                                            egui::RichText::new("Connect pen")
-                                                .size(11.0)
-                                                .color(p.muted),
-                                        );
-                                        return;
-                                    };
-                                    let label = if installed { "Reinstall" } else { "Install" };
-                                    if ui.add_enabled(!busy, primary_button(p, label)).clicked() {
-                                        self.dispatch_catalog_install(
-                                            root.clone(),
-                                            vec![e.clone()],
-                                            if prefer_kondoo_default {
-                                                Some(true)
-                                            } else {
-                                                None
-                                            },
-                                        );
-                                    }
-                                    if e.tessloff.is_some()
-                                        && e.kondoo.is_some()
-                                        && !prefer_kondoo_default
-                                        && ui
-                                            .add_enabled(!busy, egui::Button::new("via Kondoo"))
-                                            .clicked()
-                                    {
-                                        self.dispatch_catalog_install(
-                                            root.clone(),
-                                            vec![e.clone()],
-                                            Some(true),
-                                        );
-                                    }
-                                },
-                            );
-                        });
-                    });
-                ui.add_space(6.0);
+        let mut install: Option<(PathBuf, index::Entry, Option<bool>)> = None;
+        let grid_view = self.grid_view;
+        let covers_store = &mut self.covers;
+        let mut entry_ui = |ui: &mut egui::Ui, e: &index::Entry, card_w: Option<f32>| {
+            let url = e.tessloff.as_ref().map(|(m, _)| m.png_url());
+            covers_store.request(&e.mid, None, url);
+            let installed = on_pen.contains(&e.mid);
+            let pills = |ui: &mut egui::Ui| {
+                if installed {
+                    pill(ui, "On Pen", p.success, p.success_soft);
+                }
+                if let Some((_, v)) = &e.tessloff {
+                    pill(ui, &format!("Tessloff v{v}"), p.accent, p.accent_soft);
+                }
+                if let Some(k) = &e.kondoo {
+                    pill(ui, &format!("Kondoo ({})", human(k.zip_len)), p.kondoo, p.kondoo_soft);
+                }
+            };
+            let mut buttons = |ui: &mut egui::Ui| {
+                let Some(root) = &pen_root else {
+                    ui.label(egui::RichText::new("Connect pen").size(11.0).color(p.muted));
+                    return;
+                };
+                let label = if installed { "Reinstall" } else { "Install" };
+                if ui.add_enabled(!busy, primary_button(p, label)).clicked() {
+                    install = Some((root.clone(), e.clone(), prefer_kondoo_default.then_some(true)));
+                }
+                if e.tessloff.is_some()
+                    && e.kondoo.is_some()
+                    && !prefer_kondoo_default
+                    && ui.add_enabled(!busy, egui::Button::new("via Kondoo")).clicked()
+                {
+                    install = Some((root.clone(), e.clone(), Some(true)));
+                }
+            };
+            let sub = if e.kind.is_empty() {
+                format!("{} · {}", e.mid, e.publisher)
+            } else {
+                format!("{} · {} · {}", e.mid, e.publisher, e.kind)
+            };
+            match card_w {
+                Some(w) => covers::card(ui, p, covers_store, &e.mid, (&e.title, &sub), w, |ui| {
+                    pills(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| buttons(ui));
+                }),
+                None => covers::row(
+                    ui,
+                    p,
+                    covers_store,
+                    &e.mid,
+                    &e.title,
+                    |ui| {
+                        ui.label(egui::RichText::new(&sub).size(11.5).color(p.muted));
+                        pills(ui);
+                    },
+                    |ui| buttons(ui),
+                ),
             }
-        });
+        };
+        if grid_view {
+            covers::grid(ui, &filtered, |ui, e, w| entry_ui(ui, e, Some(w)));
+        } else {
+            covers::list(ui, &filtered, |ui, e| entry_ui(ui, e, None));
+        }
+        if let Some((root, e, prefer)) = install {
+            self.dispatch_catalog_install(root, vec![e], prefer);
+        }
     }
 
     fn render_transfers(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -4215,5 +4041,21 @@ impl OtterApp {
                 }
             });
         });
+    }
+}
+
+/// "Delete", then "Yes, Delete" / "No"; true once confirmed. Right-to-left layouts.
+fn delete_buttons(ui: &mut egui::Ui, p: &Palette, confirm: &mut Option<String>, key: &str) -> bool {
+    if confirm.as_deref() == Some(key) {
+        if ui.small_button("No").clicked() {
+            *confirm = None;
+        }
+        ui.small_button(egui::RichText::new("Yes, Delete").color(p.danger).strong())
+            .clicked()
+    } else {
+        if ui.small_button(egui::RichText::new("Delete").color(p.danger)).clicked() {
+            *confirm = Some(key.to_string());
+        }
+        false
     }
 }

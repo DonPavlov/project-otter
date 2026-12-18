@@ -199,6 +199,7 @@ impl Worker {
                 .expect("tokio runtime");
             rt.block_on(async move {
                 let mut api = Client::new(initial_conns).expect("http client");
+                let cover_slots = Arc::new(tokio::sync::Semaphore::new(2));
                 #[cfg(feature = "ble")]
                 let mut ble_cancel: Option<Arc<AtomicBool>> = None;
 
@@ -920,6 +921,7 @@ impl Worker {
                             let api_c = api.clone();
                             let tx = msg_tx.clone();
                             let w = wake.clone();
+                            let slots = cover_slots.clone();
                             tokio::spawn(async move {
                                 // The local cache comes first: reading the pen means slow USB
                                 // I/O, and the server means a download, on every start.
@@ -931,6 +933,8 @@ impl Worker {
                                 } else if let Some(lp) = local_path.filter(|p| p.is_file()) {
                                     (std::fs::read(lp).ok(), true)
                                 } else if let Some(u) = url {
+                                    // At most two cover downloads at once, gentle on the servers.
+                                    let _slot = slots.acquire().await;
                                     (api_c.get_bytes(&u).await.ok(), true)
                                 } else {
                                     (None, false)
@@ -946,7 +950,7 @@ impl Worker {
                                             let _ = std::fs::rename(&tmp, &cached);
                                         }
                                     }
-                                    let thumb = img.thumbnail(140, 180).to_rgba8();
+                                    let thumb = img.thumbnail(360, 360).to_rgba8();
                                     let size = [thumb.width() as usize, thumb.height() as usize];
                                     Some((thumb.into_raw(), size))
                                 })
