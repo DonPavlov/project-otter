@@ -32,16 +32,21 @@ tools=target/appimage-tools
 mkdir -p "$tools"
 fetch() {
     local url=$1 sha=$2 file=$tools/$(basename "$1")
-    if ! echo "$sha  $file" | sha256sum -c --status 2>/dev/null; then
-        curl -sSfL -o "$file.tmp" "$url"
-        echo "$sha  $file.tmp" | sha256sum -c --status || { echo "checksum mismatch for $url" >&2; rm -f "$file.tmp"; exit 1; }
+    # stdout is the path the caller runs: nothing else may print there.
+    if ! echo "$sha  $file" | sha256sum -c --status >/dev/null 2>&1; then
+        curl -sSfL -o "$file.tmp" "$url" || { echo "download failed: $url" >&2; exit 1; }
+        if ! echo "$sha  $file.tmp" | sha256sum -c --status >/dev/null 2>&1; then
+            echo "checksum mismatch for $url" >&2
+            rm -f "$file.tmp"
+            exit 1
+        fi
         mv "$file.tmp" "$file"
     fi
     chmod +x "$file"
     echo "$file"
 }
-tool=$(fetch "$TOOL_URL" "$TOOL_SHA")
-runtime=$(fetch "$RUNTIME_URL" "$RUNTIME_SHA")
+tool=$(fetch "$TOOL_URL" "$TOOL_SHA") || exit 1
+runtime=$(fetch "$RUNTIME_URL" "$RUNTIME_SHA") || exit 1
 
 app=target/appimage/Otter.AppDir
 rm -rf "$app"
