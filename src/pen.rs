@@ -79,7 +79,7 @@ mod automount {
 
     /// Set in tests and smoke runs so real pens are never mounted, adopted or repaired.
     fn disabled() -> bool {
-        std::env::var_os("OTTER_NO_AUTOMOUNT").is_some()
+        std::env::var_os("OTTER_NO_AUTOMOUNT").is_some() || super::fake_mounts().is_some()
     }
 
     #[cfg(target_os = "linux")]
@@ -88,6 +88,14 @@ mod automount {
             fs::read_to_string(format!("/sys/class/block/{dev}/{v}"))
                 .is_ok_and(|s| s.trim().eq_ignore_ascii_case("Tiptoi"))
         })
+    }
+
+    /// Keeps automount off a pen the user just ejected, until it is plugged in again.
+    #[cfg(target_os = "linux")]
+    pub fn mark_ejected(node: &str) {
+        if let Some(seq) = diskseq_of(node.trim_start_matches("/dev/")) {
+            TRIED.lock().unwrap().get_or_insert_with(HashSet::new).insert(format!("{node}#{}", seq.trim()));
+        }
     }
 
     pub fn take_repair_note() -> Option<String> {
@@ -736,6 +744,12 @@ pub fn find_ci(dir: &Path, name: &str) -> PathBuf {
     dir.join(name)
 }
 
+/// `OTTER_MOUNTS`: folders that stand in for the mounted drives (tests, GUI harness).
+pub(crate) fn fake_mounts() -> Option<Vec<PathBuf>> {
+    let v = std::env::var_os("OTTER_MOUNTS").filter(|v| !v.is_empty())?;
+    Some(std::env::split_paths(&v).collect())
+}
+
 impl Pen {
     pub fn open(root: PathBuf) -> Result<Pen> {
         let pen = Pen { root };
@@ -751,6 +765,10 @@ impl Pen {
     /// Returns all mounted pen root paths across Linux, macOS, and Windows.
     pub fn detect_all() -> Vec<PathBuf> {
         let mut found = Vec::new();
+        if let Some(roots) = fake_mounts() {
+            found.extend(roots.into_iter().filter(|r| find_ci(&find_ci(r, "configure"), "settings.ini").is_file()));
+            return found;
+        }
         #[cfg(target_os = "linux")]
         {
             automount::run();
@@ -813,6 +831,7 @@ impl Pen {
         #[cfg(target_os = "linux")]
         {
             let m = automount::mount_of(root).context("pen is not mounted")?;
+            automount::mark_ejected(&m.node);
             let o = std::process::Command::new("udisksctl")
                 .args(["unmount", "--no-user-interaction", "-b", &m.node])
                 .output()?;

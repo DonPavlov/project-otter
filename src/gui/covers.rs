@@ -45,6 +45,11 @@ impl Covers {
         });
     }
 
+    #[cfg(test)]
+    pub fn loaded(&self, key: &str) -> bool {
+        self.tex.contains_key(key)
+    }
+
     pub fn ready(&mut self, ctx: &egui::Context, key: String, rgba: &[u8], size: [usize; 2]) {
         let img = egui::ColorImage::from_rgba_unmultiplied(size, rgba);
         let tex = ctx.load_texture(format!("cover_{key}"), img, egui::TextureOptions::LINEAR);

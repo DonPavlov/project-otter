@@ -951,7 +951,7 @@ impl Worker {
                                             let _ = std::fs::rename(&tmp, &cached);
                                         }
                                     }
-                                    let thumb = img.thumbnail(360, 360).to_rgba8();
+                                    let thumb = img.thumbnail(224, 224).to_rgba8();
                                     let size = [thumb.width() as usize, thumb.height() as usize];
                                     Some((thumb.into_raw(), size))
                                 })

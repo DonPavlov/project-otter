@@ -44,6 +44,15 @@ pub enum TipAction {
     },
     /// Update every outdated title on the pen.
     Update,
+    /// Read every title on the pen and list the damaged ones (cut off, changed or no title file).
+    Check {
+        /// Download damaged titles again from the catalog.
+        #[arg(long)]
+        redownload: bool,
+        /// Delete damaged titles (with --redownload: only those not in the catalog).
+        #[arg(long)]
+        delete: bool,
+    },
     /// Remove OS index/trash clutter and leftover .part files from the pen.
     Clean {
         #[arg(short, long)]
@@ -101,6 +110,7 @@ async fn install(
     client: &reqwest::Client,
     pen: &TiptoiPen,
     p: &Product,
+    cat: &Catalog,
     sink: &dyn ProgressSink,
 ) -> Result<()> {
     if p.is_create() && !pen.log.rev.supports_create() {
@@ -118,7 +128,7 @@ async fn install(
         Some("cdn.ravensburger.de".into()),
     );
     let cached = tiptoi::download_with_progress(client, p, sink, tid, None).await?;
-    pen.put_verified(&cached, &p.file_name(), sink, tid, None)?;
+    pen.install_title(&cached, p, cat, sink, tid)?;
     sink.finish(tid, true, format!("{} installed", p.name));
     println!("installed {}", p.file_name());
     Ok(())
@@ -228,7 +238,7 @@ pub async fn run(pen_arg: Option<PathBuf>, action: TipAction) -> Result<()> {
                 .map(|t| resolve(&cat, t))
                 .collect::<Result<_>>()?;
             for t in todo {
-                install(&client, &p, t, sink).await?;
+                install(&client, &p, t, &cat, sink).await?;
             }
         }
         TipAction::Import { files } => {
@@ -271,17 +281,51 @@ pub async fn run(pen_arg: Option<PathBuf>, action: TipAction) -> Result<()> {
         TipAction::Update => {
             let p = pen()?;
             let cat = tiptoi::load_catalog(&client, true).await?;
-            let todo: Vec<&Product> = p
+            let mut todo: Vec<&Product> = p
                 .installed()
                 .iter()
                 .filter(|i| i.outdated(&cat))
                 .filter_map(|i| cat.match_installed(i))
                 .collect();
+            todo.sort_by(|a, b| a.name.cmp(&b.name));
+            todo.dedup_by(|a, b| a.name == b.name);
             if todo.is_empty() {
                 println!("everything is up to date");
             }
             for t in todo {
-                install(&client, &p, t, sink).await?;
+                install(&client, &p, t, &cat, sink).await?;
+            }
+        }
+        TipAction::Check { redownload, delete } => {
+            let p = pen()?;
+            let tid = sink.start("Checking titles", 0, Phase::Verifying, None);
+            let damaged = p.check_titles(sink, tid)?;
+            sink.finish(tid, true, format!("{} damaged", damaged.len()));
+            if damaged.is_empty() {
+                println!("all {} title(s) are fine", p.installed().len());
+                return Ok(());
+            }
+            for (file, d) in &damaged {
+                println!("damaged  {file}  ({})", d.describe());
+            }
+            let cat = if redownload { Some(tiptoi::load_catalog(&client, false).await?) } else { None };
+            let mut left = 0;
+            for (file, _) in &damaged {
+                let inst = p.installed().into_iter().find(|i| &i.file == file);
+                let known = cat.as_ref().zip(inst.as_ref()).and_then(|(c, i)| c.match_installed(i));
+                if let (Some(c), Some(k)) = (&cat, known) {
+                    install(&client, &p, k, c, sink).await?;
+                } else if delete {
+                    p.delete(file)?;
+                    println!("deleted {file}");
+                } else {
+                    left += 1;
+                }
+            }
+            if left > 0 {
+                println!(
+                    "{left} damaged title(s) left; --redownload gets them from the catalog, --delete removes them"
+                );
             }
         }
         TipAction::Clean { yes } => {

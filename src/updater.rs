@@ -147,12 +147,22 @@ fn parse_version(raw: &str) -> Result<Version> {
     Version::parse(trimmed).with_context(|| format!("invalid version {raw:?}"))
 }
 
-fn select_platform_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
-    select_asset(assets, std::env::consts::OS, std::env::consts::ARCH)
+/// The AppImage this process runs from, if any: updates replace that file, not the binary inside.
+pub fn appimage_path() -> Option<PathBuf> {
+    std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file())
 }
 
-/// The release binary for `os`/`arch`; an Apple silicon Mac may run the Intel one (Rosetta).
-fn select_asset<'a>(assets: &'a [GithubAsset], os: &str, arch: &str) -> Option<&'a GithubAsset> {
+fn select_platform_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
+    select_asset(assets, std::env::consts::OS, std::env::consts::ARCH, appimage_path().is_some())
+}
+
+/// The release binary for `os`/`arch` (the AppImage when running as one); an Apple silicon Mac
+/// may run the Intel one (Rosetta).
+fn select_asset<'a>(assets: &'a [GithubAsset], os: &str, arch: &str, appimage: bool) -> Option<&'a GithubAsset> {
+    if appimage {
+        let want = format!("otter-{os}-{arch}.appimage");
+        return assets.iter().find(|a| a.name.to_lowercase() == want);
+    }
     let find = |arch: &str| {
         let names = [format!("otter-{os}-{arch}"), format!("otter-{arch}-unknown-{os}")];
         assets.iter().find(|a| {
@@ -304,7 +314,10 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 
 /// Downloads the updated binary over HTTPS, requires SHA-256 verification, and atomically replaces current_exe.
 pub async fn apply(api: &Client, info: &UpdateInfo, sink: &dyn ProgressSink) -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("locating current executable")?;
+    let exe = match appimage_path() {
+        Some(p) => p,
+        None => std::env::current_exe().context("locating current executable")?,
+    };
     #[cfg(target_os = "macos")]
     if exe.to_string_lossy().contains(".app/Contents/MacOS") {
         bail!(
@@ -479,12 +492,14 @@ mod tests {
         let all = assets(&[
             "otter-linux-x86_64",
             "otter-linux-x86_64.sha256",
+            "otter-linux-x86_64.AppImage",
+            "otter-linux-x86_64.AppImage.sha256",
             "otter-macos-x86_64",
             "otter-macos-x86_64.sha256",
             "otter-windows-x86_64.exe",
             "otter-windows-x86_64.exe.sha256",
         ]);
-        let pick = |os, arch| select_asset(&all, os, arch).map(|a| a.name.as_str());
+        let pick = |os, arch| select_asset(&all, os, arch, false).map(|a| a.name.as_str());
         assert_eq!(pick("linux", "x86_64"), Some("otter-linux-x86_64"));
         assert_eq!(pick("windows", "x86_64"), Some("otter-windows-x86_64.exe"));
         assert_eq!(pick("macos", "x86_64"), Some("otter-macos-x86_64"));
@@ -492,12 +507,16 @@ mod tests {
         assert_eq!(pick("macos", "aarch64"), Some("otter-macos-x86_64"));
         assert_eq!(pick("linux", "aarch64"), None);
         assert_eq!(pick("windows", "aarch64"), None);
+        // Running as an AppImage, the update is the AppImage; never the plain binary.
+        let app = |os, arch| select_asset(&all, os, arch, true).map(|a| a.name.as_str());
+        assert_eq!(app("linux", "x86_64"), Some("otter-linux-x86_64.AppImage"));
+        assert_eq!(app("linux", "aarch64"), None);
     }
 
     #[test]
     fn prefers_a_native_apple_silicon_binary() {
         let all = assets(&["otter-macos-x86_64", "otter-macos-aarch64"]);
-        let got = select_asset(&all, "macos", "aarch64").map(|a| a.name.as_str());
+        let got = select_asset(&all, "macos", "aarch64", false).map(|a| a.name.as_str());
         assert_eq!(got, Some("otter-macos-aarch64"));
     }
 

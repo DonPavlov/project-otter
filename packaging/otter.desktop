@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Project Otter
+Comment=Manager for BOOKii and tiptoi reading pens
+Exec=otter
+Icon=otter
+Terminal=false
+Categories=Utility;Education;
+StartupWMClass=otter

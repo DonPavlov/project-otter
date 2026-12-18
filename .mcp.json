@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "otter-gui": {
+      "type": "stdio",
+      "command": "python3",
+      "args": ["tools/gui-mcp/otter_gui_mcp.py"]
+    }
+  }
+}

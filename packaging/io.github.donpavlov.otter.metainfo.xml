@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.donpavlov.otter</id>
+  <name>Project Otter</name>
+  <summary>Manager for BOOKii and tiptoi reading pens</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>Unofficial manager for optical reading pens: see what is on the pen, update and install
+    titles, back up and restore. Not affiliated with the pen makers.</p>
+  </description>
+  <launchable type="desktop-id">otter.desktop</launchable>
+  <url type="homepage">https://github.com/DonPavlov/project-otter</url>
+  <provides>
+    <binary>otter</binary>
+  </provides>
+</component>

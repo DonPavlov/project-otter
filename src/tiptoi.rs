@@ -283,7 +283,11 @@ pub async fn load_articles(client: &reqwest::Client, refresh: bool) -> Result<Ar
 }
 
 pub fn cover_url(article: &str) -> String {
-    format!("{COVER_URL}/{article}.jpg")
+    let base = std::env::var("OTTER_TIPTOI_COVER_URL")
+        .ok()
+        .filter(|u| catalog_url_allowed(u))
+        .unwrap_or_else(|| COVER_URL.into());
+    format!("{}/{article}.jpg", base.trim_end_matches('/'))
 }
 
 pub fn is_safe_name(n: &str) -> bool {
@@ -313,16 +317,19 @@ fn url_basename(url: &str) -> String {
         .to_string()
 }
 
+fn hex(b: &u8) -> Option<u8> {
+    (*b as char).to_digit(16).map(|d| d as u8)
+}
+
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let (Some(h), Some(l)) = (bytes.get(i + 1).and_then(hex), bytes.get(i + 2).and_then(hex))
         {
-            out.push(v);
+            out.push(h << 4 | l);
             i += 3;
             continue;
         }
@@ -359,8 +366,9 @@ fn catalog_url_allowed(url: &str) -> bool {
     if url.starts_with("https://") {
         return true;
     }
-    let test_override = std::env::var_os("OTTER_TIPTOI_CATALOG_URL").is_some()
-        || std::env::var_os("OTTER_TIPTOI_PORTAL_URL").is_some();
+    let test_override = ["OTTER_TIPTOI_CATALOG_URL", "OTTER_TIPTOI_PORTAL_URL", "OTTER_TIPTOI_COVER_URL"]
+        .iter()
+        .any(|v| std::env::var_os(v).is_some());
     test_override && (url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:"))
 }
 
@@ -369,6 +377,14 @@ fn effective_catalog_url() -> String {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| CATALOG_URL.to_string())
+}
+
+/// The catalog is Latin-1; UTF-8 is taken as such, should the file ever change.
+fn catalog_text(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => s.to_string(),
+        Err(_) => bytes.iter().map(|&b| b as char).collect(),
+    }
 }
 
 pub fn parse_catalog(text: &str) -> Catalog {
@@ -434,8 +450,7 @@ pub async fn load_catalog(client: &reqwest::Client, refresh: bool) -> Result<Cat
             bail!("tiptoi catalog: HTTP {}", r.status());
         }
         let bytes = r.bytes().await?;
-        let text: String = bytes.iter().map(|&b| b as char).collect();
-        let cat = parse_catalog(&text);
+        let cat = parse_catalog(&catalog_text(&bytes));
         if cat.products.is_empty() {
             bail!("tiptoi catalog is empty or has an unknown format");
         }
@@ -668,10 +683,7 @@ impl PenLog {
 
 pub fn parse_fw_number(fw: &str) -> Option<u32> {
     let clean = fw.trim().replace("MT", "");
-    if clean.len() < 3 {
-        return None;
-    }
-    clean[clean.len() - 3..].parse().ok()
+    clean.get(clean.len().checked_sub(3)?..)?.parse().ok()
 }
 
 /// Parses `.tiptoi.log`: binary `0x00`/`0xFF`-delimited tokens (serial, fw, lang, mcu) or `KEY=VALUE` fallback.
@@ -797,6 +809,65 @@ pub fn parse_gme_header(head: &[u8]) -> Option<GmeHeader> {
     Some(GmeHeader { id, date, language })
 }
 
+/// Why a title file cannot be played.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Damage {
+    Unreadable(String),
+    NoHeader,
+    /// Cut off or changed: the byte sum in the last four bytes does not match.
+    Checksum,
+}
+
+impl Damage {
+    pub fn describe(&self) -> String {
+        match self {
+            Damage::Unreadable(e) => crate::lang::tf!("cannot be read ({e})", "nicht lesbar ({e})"),
+            Damage::NoHeader => crate::lang::t("not a tiptoi title file", "keine tiptoi-Titeldatei").into(),
+            Damage::Checksum => crate::lang::t("incomplete or damaged", "unvollständig oder beschädigt").into(),
+        }
+    }
+}
+
+/// A `.gme` ends with a little-endian u32: the sum of all bytes before it. `on_read` gets the
+/// bytes read so far, and stops the check when it returns false.
+pub fn check_gme(path: &Path, mut on_read: impl FnMut(u64) -> bool) -> Option<Damage> {
+    let unreadable = |e: std::io::Error| Some(Damage::Unreadable(e.to_string()));
+    let mut f = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) => return unreadable(e),
+    };
+    let mut buf = vec![0u8; 1 << 20];
+    let (mut sum, mut tail, mut first) = (0u32, [0u8; 4], true);
+    let mut read = 0u64;
+    loop {
+        let n = match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => return unreadable(e),
+        };
+        if first {
+            first = false;
+            if parse_gme_header(&buf[..n]).is_none() {
+                return Some(Damage::NoHeader);
+            }
+        }
+        for &b in &buf[..n] {
+            // The last four bytes seen so far are the stored sum, not part of it.
+            sum = sum.wrapping_add(tail[0] as u32);
+            tail = [tail[1], tail[2], tail[3], b];
+        }
+        read += n as u64;
+        if !on_read(n as u64) {
+            return None;
+        }
+    }
+    if first {
+        return Some(Damage::NoHeader);
+    }
+    // `tail` started as zeros, so `sum` covers exactly the bytes before the last four.
+    (u32::from_le_bytes(tail) != sum || read < 0x44).then_some(Damage::Checksum)
+}
+
 #[derive(Debug, Clone)]
 pub struct Installed {
     pub file: String,
@@ -850,10 +921,31 @@ pub enum FirmwareStatus {
 
 // ---------------------------------------------------------------- pen
 
+/// Reads any `LanguageInfo*.txt` file on the pen to resolve the exact update filename for its
+/// language, falling back to the built-in `PenRev` table.
+fn find_fw_target(root: &Path, log: &PenLog) -> String {
+    if let Ok(rd) = fs::read_dir(root) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with("languageinfo")
+                && name.ends_with(".txt")
+                && let Ok(text) = fs::read_to_string(e.path())
+                && let Some(found) = parse_language_info_file(&text, &log.language)
+            {
+                return found;
+            }
+        }
+    }
+    log.rev.firmware_target_file(&log.language).to_string()
+}
+
 #[derive(Debug, Clone)]
 pub struct TiptoiPen {
     pub root: PathBuf,
     pub log: PenLog,
+    /// Read when the pen was opened, so the UI never touches the pen while drawing.
+    pub fw_target: String,
+    pub space_at_open: Option<(u64, u64)>,
 }
 
 impl TiptoiPen {
@@ -868,28 +960,35 @@ impl TiptoiPen {
         let log = fs::read(&log_path)
             .map(|d| parse_log(&d))
             .unwrap_or_default();
-        Ok(TiptoiPen { root, log })
+        let fw_target = find_fw_target(&root, &log);
+        let space_at_open = crate::pen::fs_space(&root);
+        Ok(TiptoiPen { root, log, fw_target, space_at_open })
     }
 
     pub fn detect_all() -> Vec<TiptoiPen> {
         crate::pen::Pen::ensure_automount();
         let mut roots: Vec<PathBuf> = Vec::new();
+        let fake = crate::pen::fake_mounts();
+        let real = fake.is_none();
+        roots.extend(fake.unwrap_or_default());
         #[cfg(target_os = "linux")]
         for m in fs::read_to_string("/proc/self/mounts").unwrap_or_default().lines() {
             let mut it = m.split(' ');
             let (Some(node), Some(mp), Some(fs_ty)) = (it.next(), it.next(), it.next()) else {
                 continue;
             };
-            if node.starts_with("/dev/") && matches!(fs_ty, "vfat" | "msdos" | "exfat" | "fuseblk") {
+            if real && node.starts_with("/dev/") && matches!(fs_ty, "vfat" | "msdos" | "exfat" | "fuseblk") {
                 roots.push(PathBuf::from(crate::pen::unescape_mount(mp)));
             }
         }
         #[cfg(target_os = "macos")]
-        if let Ok(rd) = fs::read_dir("/Volumes") {
+        if real && let Ok(rd) = fs::read_dir("/Volumes") {
             roots.extend(rd.flatten().map(|e| e.path()));
         }
         #[cfg(windows)]
-        roots.extend((b'D'..=b'Z').map(|l| PathBuf::from(format!("{}:\\", l as char))));
+        if real {
+            roots.extend((b'D'..=b'Z').map(|l| PathBuf::from(format!("{}:\\", l as char))));
+        }
 
         let mut pens: Vec<TiptoiPen> = Vec::new();
         for r in roots {
@@ -1030,6 +1129,40 @@ impl TiptoiPen {
         Ok(())
     }
 
+    /// Writes a downloaded title under its catalog name, then removes older copies of the same
+    /// title kept under another file name (matched by URL name or unique id).
+    pub fn install_title(&self, cached: &Path, p: &Product, cat: &Catalog, sink: &dyn ProgressSink, task_id: TaskId) -> Result<()> {
+        let name = p.file_name();
+        self.put_verified(cached, &name, sink, task_id, None)?;
+        for old in self.installed() {
+            if !old.file.eq_ignore_ascii_case(&name) && cat.match_installed(&old).is_some_and(|m| m.name == p.name) {
+                self.delete(&old.file)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads every title on the pen and returns the damaged ones, with progress over all bytes.
+    pub fn check_titles(&self, sink: &dyn ProgressSink, task_id: TaskId) -> Result<Vec<(String, Damage)>> {
+        let titles = self.installed();
+        sink.set_phase(task_id, Phase::Verifying);
+        sink.set_len(task_id, titles.iter().map(|t| t.size).sum());
+        let mut out = Vec::new();
+        for t in titles {
+            let damage = check_gme(&self.root.join(&t.file), |n| {
+                sink.inc(task_id, n);
+                !sink.is_cancelled()
+            });
+            if sink.is_cancelled() {
+                bail!("cancelled");
+            }
+            if let Some(d) = damage {
+                out.push((t.file, d));
+            }
+        }
+        Ok(out)
+    }
+
     /// Copies `src` to the pen as `file`: cluster-aware space check, `.part` write, flash `sync_all`,
     /// SHA-256 read-back verification off the pen, and atomic rename.
     pub fn put_verified(
@@ -1051,7 +1184,7 @@ impl TiptoiPen {
         let total = fs::metadata(src)?.len();
         let src_sha = checksum::sha256_file(src)?;
 
-        if let Some((free, _)) = self.space() {
+        if let Some((_, free)) = self.space() {
             // Cluster-round peak usage: old file remains until rename finishes.
             let needed = round_to_cluster(&self.root, total);
             if needed > free {
@@ -1134,6 +1267,9 @@ impl TiptoiPen {
         if parse_gme_header(&head[..n]).is_none() {
             bail!("{name} does not have a valid CHOMPTECH .gme header");
         }
+        if let Some(d) = check_gme(src, |_| true) {
+            bail!("{name} is {}", d.describe());
+        }
         self.put_verified(src, &name, sink, task_id, None)?;
         Ok(name)
     }
@@ -1199,25 +1335,13 @@ impl TiptoiPen {
         Ok((count, freed))
     }
 
-    /// Reads any `LanguageInfo*.txt` file on the pen to resolve the exact update filename for `lang`,
-    /// falling back to the built-in `PenRev` table.
+    /// Update file name the pen looks for, as found when it was opened.
     pub fn firmware_target_file(&self) -> String {
-        if let Ok(rd) = fs::read_dir(&self.root) {
-            for e in rd.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.to_lowercase().starts_with("languageinfo")
-                    && name.to_lowercase().ends_with(".txt")
-                    && let Ok(text) = fs::read_to_string(e.path())
-                    && let Some(found) = parse_language_info_file(&text, &self.log.language)
-                {
-                    return found;
-                }
-            }
+        if self.fw_target.is_empty() {
+            find_fw_target(&self.root, &self.log)
+        } else {
+            self.fw_target.clone()
         }
-        self.log
-            .rev
-            .firmware_target_file(&self.log.language)
-            .to_string()
     }
 
     pub fn firmware_status(&self, cat_fw: Option<&Firmware>) -> FirmwareStatus {
@@ -1228,7 +1352,10 @@ impl TiptoiPen {
             return FirmwareStatus::Unknown;
         }
         let fw_rev = fw.revision();
-        if self.log.rev != fw_rev || fw_rev == PenRev::Unknown {
+        // Second letter is the language (6GE027: G = German); never offer another language's image.
+        let lang = |v: &str| v.chars().nth(1).filter(|c| c.is_ascii_alphabetic());
+        let other_lang = matches!((lang(&self.log.firmware), lang(&fw.version)), (Some(a), Some(b)) if a != b);
+        if self.log.rev != fw_rev || fw_rev == PenRev::Unknown || other_lang {
             return FirmwareStatus::DifferentGeneration {
                 pen_fw: self.log.firmware.clone(),
                 catalog_fw: fw.version.clone(),
@@ -1267,6 +1394,9 @@ impl TiptoiPen {
         };
         if !catalog_url_allowed(&fw.url) {
             bail!("refusing non-https firmware URL {}", fw.url);
+        }
+        if !is_safe_name(&fw.version) {
+            bail!("unsafe firmware version '{}'", fw.version);
         }
         let fw_dir = cache_dir().join("firmware");
         fs::create_dir_all(&fw_dir)?;
@@ -1478,6 +1608,10 @@ pub async fn download_with_progress(
         let _ = fs::remove_file(&part);
         bail!("downloaded file for {} is not a valid CHOMPTECH .gme", p.name);
     }
+    if check_gme(&part, |_| true).is_some() {
+        let _ = fs::remove_file(&part);
+        bail!("download of {} is damaged (checksum); try again", p.name);
+    }
     checksum::verify_and_record(&part, done, None)?;
     let sha = checksum::sha256_file(&part)?;
     fs::rename(&part, &target)?;
@@ -1603,11 +1737,7 @@ pub fn backup_with_progress(
     sink: &dyn ProgressSink,
     task_id: TaskId,
 ) -> Result<PathBuf> {
-    let serial = if pen.log.serial.is_empty() {
-        "pen".to_string()
-    } else {
-        pen.log.serial.clone()
-    };
+    let serial = backup_folder(&pen.log.serial);
     let prev = list_backups(root, &serial).into_iter().next();
     let prev_manifest: Option<BackupManifest> = prev
         .as_ref()
@@ -1615,7 +1745,9 @@ pub fn backup_with_progress(
         .and_then(|b| serde_json::from_slice(&b).ok());
 
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let dest = root.join(&serial).join(&stamp);
+    let done = root.join(&serial).join(&stamp);
+    // Written under a .partial name and renamed once complete, so a cut-off copy is never listed.
+    let dest = root.join(&serial).join(format!("{stamp}{PARTIAL}"));
     fs::create_dir_all(&dest)?;
 
     let mut files = Vec::new();
@@ -1663,9 +1795,12 @@ pub fn backup_with_progress(
         entries: manifest_entries,
     };
     fs::write(dest.join("otter-backup.json"), serde_json::to_vec_pretty(&manifest)?)?;
+    fs::rename(&dest, &done)?;
     record_tiptoi_seen(pen, Some(created));
-    Ok(dest)
+    Ok(done)
 }
+
+const PARTIAL: &str = ".partial";
 
 fn collect(base: &Path, dir: &Path, out: &mut Vec<(PathBuf, u64)>) -> Result<()> {
     for e in fs::read_dir(dir)?.flatten() {
@@ -1689,13 +1824,22 @@ fn collect(base: &Path, dir: &Path, out: &mut Vec<(PathBuf, u64)>) -> Result<()>
     Ok(())
 }
 
+/// Folder name for a pen's backups: its serial, with anything but letters, digits, - and _ replaced.
+fn backup_folder(serial: &str) -> String {
+    let s: String = serial
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if s.is_empty() { "pen".into() } else { s }
+}
+
 pub fn list_backups(root: &Path, serial: &str) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = fs::read_dir(root.join(serial))
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_dir())
+        .filter(|p| p.is_dir() && !p.to_string_lossy().ends_with(PARTIAL))
         .collect();
     v.sort();
     v.reverse();
@@ -1762,6 +1906,13 @@ pub fn restore_with_progress(
             let actual = checksum::sha256_file(&e.path())?;
             if actual != entry.sha256 {
                 bail!("backup file {file} failed SHA-256 check against otter-backup.json");
+            }
+        } else {
+            // No manifest to check against (older or hand-made backup): at least a valid header.
+            let mut head = [0u8; 0x100];
+            let n = fs::File::open(e.path())?.read(&mut head)?;
+            if parse_gme_header(&head[..n]).is_none() || check_gme(&e.path(), |_| true).is_some() {
+                bail!("backup file {file} is not a valid title");
             }
         }
         pen.put_verified(&e.path(), &file, sink, task_id, None)?;
@@ -1855,6 +2006,8 @@ Items._id,Items._version,Items._url,Items._fileName\r\n\
         assert_eq!(a.for_title("WissenQuizzen1"), None);
         assert_eq!(a.for_title("Abenteuer_Grosswerden_Liv"), Some("00333"));
         assert_eq!(cover_url("00130"), format!("{COVER_URL}/00130.jpg"));
+        assert_eq!(catalog_text(b"M\xe4rchen"), "Märchen");
+        assert_eq!(catalog_text("Märchen".as_bytes()), "Märchen");
     }
 
     #[test]
@@ -1927,6 +2080,8 @@ Items._id,Items._version,Items._url,Items._fileName\r\n\
                 rev,
                 ..Default::default()
             },
+            fw_target: String::new(),
+            space_at_open: None,
         };
         assert_eq!(
             mk(PenRev::Rev12, "6GE020").firmware_status(Some(&fw)),
@@ -1944,7 +2099,57 @@ Items._id,Items._version,Items._url,Items._fileName\r\n\
             mk(PenRev::Rev3, "N0038MT").firmware_status(Some(&fw)),
             FirmwareStatus::DifferentGeneration { .. }
         ));
+        // A French Rev12 pen never gets the German image.
+        assert!(matches!(
+            mk(PenRev::Rev12, "6FE020").firmware_status(Some(&fw)),
+            FirmwareStatus::DifferentGeneration { .. }
+        ));
         assert_eq!(firmware_byte_sum(&[200, 100]), 300);
+    }
+
+    #[test]
+    fn damaged_titles_are_found() {
+        let d = tempfile::tempdir().unwrap();
+        let mut b = vec![0u8; 3 << 20];
+        b[0x14..0x18].copy_from_slice(&57u32.to_le_bytes());
+        let h = b"1CHOMPTECH DATA FORMAT CopyRight 2009 Ver2.10.090120130417GERMAN";
+        b[0x20..0x20 + h.len()].copy_from_slice(h);
+        for (i, x) in b.iter_mut().enumerate().skip(0x100) {
+            *x = (i * 7) as u8;
+        }
+        let sum = b.iter().fold(0u32, |s, &x| s.wrapping_add(x as u32));
+        let mut good = b.clone();
+        good.extend(sum.to_le_bytes());
+        let write = |name: &str, data: &[u8]| {
+            let p = d.path().join(name);
+            fs::write(&p, data).unwrap();
+            p
+        };
+        assert_eq!(check_gme(&write("ok.gme", &good), |_| true), None);
+        assert_eq!(check_gme(&write("cut.gme", &good[..good.len() - 1000]), |_| true), Some(Damage::Checksum));
+        let mut flipped = good.clone();
+        flipped[2 << 20] ^= 1;
+        assert_eq!(check_gme(&write("flip.gme", &flipped), |_| true), Some(Damage::Checksum));
+        assert_eq!(check_gme(&write("zero.gme", &vec![0u8; 4096]), |_| true), Some(Damage::NoHeader));
+        assert_eq!(check_gme(&write("empty.gme", &[]), |_| true), Some(Damage::NoHeader));
+        assert!(matches!(check_gme(&d.path().join("missing.gme"), |_| true), Some(Damage::Unreadable(_))));
+    }
+
+    #[test]
+    fn odd_bytes_and_names_stay_harmless() {
+        assert_eq!(percent_decode("%aä_00123"), "%aä_00123");
+        assert_eq!(percent_decode("M%C3%A4rchen%2"), "Märchen%2");
+        assert_eq!(parse_fw_number("6GE0\u{FFFD}1"), None);
+        assert_eq!(parse_fw_number("ä"), None);
+        assert_eq!(parse_fw_number("6GE027"), Some(27));
+        assert_eq!(backup_folder("../../Desktop"), "______Desktop");
+        assert_eq!(backup_folder(""), "pen");
+        assert_eq!(backup_folder("SER_R3-1"), "SER_R3-1");
+
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d.path().join("S1/20260101-000000")).unwrap();
+        fs::create_dir_all(d.path().join("S1/20260102-000000.partial")).unwrap();
+        assert_eq!(list_backups(d.path(), "S1"), vec![d.path().join("S1/20260101-000000")]);
     }
 
     #[test]
@@ -1961,6 +2166,8 @@ Items._id,Items._version,Items._url,Items._fileName\r\n\
         payload[0x14..0x18].copy_from_slice(&57u32.to_le_bytes());
         let hdr = b"1CHOMPTECH DATA FORMAT CopyRight 2009 Ver2.10.090120130417GERMAN";
         payload[0x20..0x20 + hdr.len()].copy_from_slice(hdr);
+        let sum = payload.iter().fold(0u32, |s, &x| s.wrapping_add(x as u32));
+        payload.extend(sum.to_le_bytes());
         fs::write(&src_gme, &payload).unwrap();
 
         let pen = TiptoiPen {
@@ -1970,6 +2177,8 @@ Items._id,Items._version,Items._url,Items._fileName\r\n\
                 rev: PenRev::Rev3,
                 ..Default::default()
             },
+            fw_target: String::new(),
+            space_at_open: None,
         };
         let sink = NullSink;
         let tid = crate::progress::next_task_id();

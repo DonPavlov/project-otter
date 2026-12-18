@@ -224,6 +224,8 @@ fn gme(id: u32, date: &str) -> Vec<u8> {
     b[0x14..0x18].copy_from_slice(&id.to_le_bytes());
     let h = format!("1CHOMPTECH DATA FORMAT CopyRight 2009 Ver2.10.0901{date}GERMAN");
     b[0x20..0x20 + h.len()].copy_from_slice(h.as_bytes());
+    let sum = b.iter().fold(0u32, |s, &x| s.wrapping_add(x as u32));
+    b.extend(sum.to_le_bytes());
     b
 }
 
@@ -323,6 +325,8 @@ fn tiptoi_catalog_update_add_clean_restore_firmware() {
         ["SER_R3", "N0038MT", "GERMAN", "3202N"],
         &[("Weltkarte.gme", 57, "20130417"), ("QuizSport.gme", 68, "20190101")],
     );
+    // Same title (unique id 57) under another name: replaced, not kept next to the update.
+    fs::write(pen.join("WK_copy.gme"), gme(57, "20130417")).unwrap();
     fs::create_dir_all(pen.join(".Spotlight-V100")).unwrap();
     fs::write(pen.join(".Spotlight-V100/Store-V2"), b"x").unwrap();
     fs::write(pen.join("._Weltkarte.gme"), b"x").unwrap();
@@ -337,10 +341,27 @@ fn tiptoi_catalog_update_add_clean_restore_firmware() {
 
     let out = ok(&["--pen", p, "tiptoi", "update"]);
     assert!(out.contains("installed Weltkarte.gme") && !out.contains("Dinosaurier"), "{out}");
+    assert_eq!(out.matches("installed Weltkarte.gme").count(), 1, "{out}");
     assert_eq!(fs::read(pen.join("Weltkarte.gme")).unwrap(), gme(57, "20141105"));
+    assert!(!pen.join("WK_copy.gme").exists(), "old copy left behind");
 
     ok(&["--pen", p, "tiptoi", "add", "WWW_Wald"]);
     assert_eq!(fs::read(pen.join("WWW_Wald.gme")).unwrap(), gme(810, "20201010"));
+
+    // Damaged titles: a cut-off catalog title comes back, a broken unknown one only goes on --delete.
+    let full = fs::read(pen.join("WWW_Wald.gme")).unwrap();
+    fs::write(pen.join("WWW_Wald.gme"), &full[..full.len() - 100]).unwrap();
+    let mut own = gme(4242, "20200101");
+    own[3000] ^= 0xFF;
+    fs::write(pen.join("Mine.gme"), &own).unwrap();
+    let out = ok(&["--pen", p, "tiptoi", "check"]);
+    assert!(out.contains("damaged  WWW_Wald.gme") && out.contains("damaged  Mine.gme") && out.contains("2 damaged title(s) left"), "{out}");
+    let out = ok(&["--pen", p, "tiptoi", "check", "--redownload"]);
+    assert!(out.contains("installed WWW_Wald.gme") && out.contains("1 damaged title(s) left"), "{out}");
+    assert_eq!(fs::read(pen.join("WWW_Wald.gme")).unwrap(), full);
+    ok(&["--pen", p, "tiptoi", "check", "--redownload", "--delete"]);
+    assert!(!pen.join("Mine.gme").exists());
+    assert!(ok(&["--pen", p, "tiptoi", "check"]).contains("are fine"));
 
     let bad = env.dir.path().join("bad.gme");
     fs::write(&bad, vec![0u8; 4096]).unwrap();

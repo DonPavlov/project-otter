@@ -6,3 +6,4 @@
 *.seg*
 *.bak
 /private/
+__pycache__/

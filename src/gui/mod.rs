@@ -2,6 +2,8 @@ mod covers;
 mod theme;
 mod tiptoi;
 mod worker;
+#[cfg(test)]
+mod tests;
 
 use crate::lang::{t, tf};
 use crate::index;
@@ -236,7 +238,9 @@ const APP_ID: &str = "otter";
 /// take it over.
 #[cfg(target_os = "linux")]
 fn install_desktop_entry() {
-    let (Some(data), Ok(exe)) = (dirs::data_dir(), std::env::current_exe()) else {
+    // An AppImage runs from a temporary mount; the menu entry must start the AppImage itself.
+    let exe = crate::updater::appimage_path().map(Ok).unwrap_or_else(std::env::current_exe);
+    let (Some(data), Ok(exe)) = (dirs::data_dir(), exe) else {
         return;
     };
     let icon = data.join("icons/hicolor/256x256/apps/otter.png");
@@ -335,9 +339,10 @@ struct OtterApp {
     pen: Option<PenSnapshot>,
     pen_error: Option<String>,
     bookii_pens: Vec<worker::BookiiPenBrief>,
-    prev_bookii_roots: HashSet<PathBuf>,
-    prev_tiptoi_roots: HashSet<PathBuf>,
-    polls_initialized: bool,
+    /// Pens of each family at the last poll; None until that family's first poll answered.
+    prev_bookii_roots: Option<HashSet<PathBuf>>,
+    prev_tiptoi_roots: Option<HashSet<PathBuf>>,
+    bookii_polled: bool,
     last_pen_poll: Instant,
     auto_synced_root: Option<PathBuf>,
     server_versions: ServerVersions,
@@ -449,9 +454,9 @@ impl OtterApp {
             pen: None,
             pen_error: None,
             bookii_pens: Vec::new(),
-            prev_bookii_roots: HashSet::new(),
-            prev_tiptoi_roots: HashSet::new(),
-            polls_initialized: false,
+            prev_bookii_roots: None,
+            prev_tiptoi_roots: None,
+            bookii_polled: false,
             last_pen_poll: Instant::now(),
             auto_synced_root: None,
             server_versions: ServerVersions {
@@ -505,6 +510,11 @@ impl OtterApp {
             let _ = app.cfg.save();
         }
         app
+    }
+
+    /// The pen to scan again: the chosen folder, else the pen shown (not the first one found).
+    fn rescan_root(&self) -> Option<PathBuf> {
+        self.pen_override.clone().or_else(|| self.pen.as_ref().map(|s| s.root.clone()))
     }
 
     fn resolve_mid_label(&self, mid: &str) -> String {
@@ -660,6 +670,7 @@ impl OtterApp {
             match msg {
                 WorkerMsg::BookiiPensListed(list) => {
                     self.bookii_pens = list;
+                    self.bookii_polled = true;
                 }
                 WorkerMsg::PenScanned(res) => {
                     if let Some(note) = crate::pen::Pen::take_repair_note() {
@@ -777,10 +788,7 @@ impl OtterApp {
                     );
                     self.banner = Some((ok, format!("{}: {detail}", task_title(&title)), Instant::now()));
                     if rescan_pen {
-                        let _ = self
-                            .worker
-                            .cmd_tx
-                            .send(Command::ScanPen(self.pen_override.clone()));
+                        let _ = self.worker.cmd_tx.send(Command::ScanPen(self.rescan_root()));
                         // Only installs change what the servers have to offer for this pen.
                         let installed = matches!(
                             title.as_str(),
@@ -1118,21 +1126,27 @@ impl eframe::App for OtterApp {
         // Hot-swap detection across both BOOKii and tiptoi pens (ideal for single-cable swaps).
         let curr_b: HashSet<PathBuf> = self.bookii_pens.iter().map(|b| b.root.clone()).collect();
         let curr_t: HashSet<PathBuf> = self.tip.pens.iter().map(|t| t.root.clone()).collect();
-        if self.polls_initialized && idle {
-            if let Some(new_t) = self.tip.pens.iter().find(|t| !self.prev_tiptoi_roots.contains(&t.root)) {
-                let k = new_t.key();
+        if idle {
+            let new_t = self.prev_tiptoi_roots.as_ref().and_then(|prev| {
+                self.tip.pens.iter().find(|t| !prev.contains(&t.root)).map(|t| t.key())
+            });
+            let new_b = self
+                .prev_bookii_roots
+                .as_ref()
+                .and_then(|prev| curr_b.iter().find(|r| !prev.contains(*r)).cloned());
+            if let Some(k) = new_t {
                 self.tip.select_key(k);
                 self.set_tiptoi_mode(true);
-            } else if let Some(new_b) = curr_b.iter().find(|r| !self.prev_bookii_roots.contains(*r)) {
-                let r = new_b.clone();
+            } else if let Some(r) = new_b {
                 let _ = self.worker.cmd_tx.send(Command::ScanPen(Some(r)));
                 self.set_tiptoi_mode(false);
             }
         }
-        self.prev_bookii_roots = curr_b;
-        self.prev_tiptoi_roots = curr_t;
-        if !self.bookii_pens.is_empty() || !self.tip.pens.is_empty() {
-            self.polls_initialized = true;
+        if self.bookii_polled || self.pen_override.is_some() {
+            self.prev_bookii_roots = Some(curr_b);
+        }
+        if self.tip.polled {
+            self.prev_tiptoi_roots = Some(curr_t);
         }
 
         if self.tiptoi_mode {
@@ -2011,7 +2025,7 @@ impl OtterApp {
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if ui.small_button(t("Rescan", "Neu suchen")).clicked() {
-                                    let _ = self.worker.cmd_tx.send(Command::ScanPen(self.pen_override.clone()));
+                                    let _ = self.worker.cmd_tx.send(Command::ScanPen(self.rescan_root()));
                                 }
                             });
                         });
@@ -2363,16 +2377,11 @@ impl OtterApp {
         }
         ui.horizontal(|ui| {
             let lead = self.tasks.get(&active_ids[0]);
+            let lead_label = lead.map(|t| task_title(&t.label)).unwrap_or("");
             let title = if active_ids.len() == 1 {
-                lead.map(|t| t.label.as_str())
-                    .unwrap_or("Working...")
-                    .to_string()
+                if lead_label.is_empty() { t("Working...", "Arbeite…").to_string() } else { lead_label.to_string() }
             } else {
-                format!(
-                    "{} active tasks - {}",
-                    active_ids.len(),
-                    lead.map(|t| t.label.as_str()).unwrap_or("")
-                )
+                tf!("{} active tasks - {}", "{} aktive Aufgaben – {}", active_ids.len(), lead_label)
             };
             ui.label(egui::RichText::new(title).strong().color(p.text));
             if let Some(t) = lead {
@@ -3197,7 +3206,7 @@ impl OtterApp {
                             .inner_margin(egui::Margin::same(10))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(&t.label).strong());
+                                    ui.label(egui::RichText::new(task_title(&t.label)).strong());
                                     let (fg, bg) = match &t.phase {
                                         Phase::Done => (p.success, p.success_soft),
                                         Phase::Failed(_) | Phase::Cancelled => {
@@ -4084,6 +4093,10 @@ fn task_title(key: &str) -> &str {
         "Delete audio" => t("Delete audio", "Audio löschen"),
         "Import book" => t("Import book", "Buch importieren"),
         "Import files" => t("Import files", "Dateien importieren"),
+        // Started by the sync and catalog code, which the CLI shares in English.
+        "Checking Tessloff & Kondoo updates" => t("Checking Tessloff & Kondoo updates", "Suche Tessloff- & Kondoo-Updates"),
+        "Loading unified catalog" => t("Loading unified catalog", "Lade den Gesamtkatalog"),
+        "Refreshing unified catalog" => t("Refreshing unified catalog", "Aktualisiere den Gesamtkatalog"),
         other => other,
     }
 }

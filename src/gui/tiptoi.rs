@@ -11,7 +11,7 @@ use crate::tiptoi::{
     Product, TiptoiPen,
 };
 use eframe::egui;
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -44,6 +44,8 @@ enum Job {
     Restore(PathBuf),
     StageFirmware(tiptoi::Firmware),
     Eject,
+    /// Read every title and report the damaged ones.
+    Check,
 }
 
 enum Msg {
@@ -53,6 +55,8 @@ enum Msg {
     Articles(tiptoi::Articles),
     Progress(ProgressEvent),
     Done(Result<String, String>),
+    /// Damaged titles of the pen at this root, after a check.
+    Damaged(PathBuf, Vec<(String, tiptoi::Damage)>),
 }
 
 struct ActiveJob {
@@ -124,6 +128,8 @@ pub struct TiptoiUi {
     catalog_error: Option<String>,
     catalog_loading: bool,
     polling: bool,
+    /// The first pen poll has answered.
+    pub polled: bool,
     last_poll: Option<Instant>,
     job: Option<ActiveJob>,
     pub banner: Option<(bool, String, Instant)>,
@@ -132,6 +138,9 @@ pub struct TiptoiUi {
     filter: Filter,
     category: String,
     confirm_delete: Option<String>,
+    /// Damaged titles found by the last check, for the pen at `damaged_for`.
+    damaged: Vec<(String, tiptoi::Damage)>,
+    damaged_for: Option<PathBuf>,
     pub backup_dir: PathBuf,
     backups_cache: Vec<BackupSummary>,
     known_cache: Vec<KnownPen>,
@@ -170,6 +179,7 @@ impl TiptoiUi {
             catalog_error: None,
             catalog_loading: false,
             polling: false,
+            polled: false,
             last_poll: None,
             job: None,
             banner: None,
@@ -178,6 +188,8 @@ impl TiptoiUi {
             filter: Filter::All,
             category: "All".into(),
             confirm_delete: None,
+            damaged: Vec::new(),
+            damaged_for: None,
             backup_dir: dir,
             backups_cache,
             known_cache,
@@ -214,6 +226,25 @@ impl TiptoiUi {
         if let Some(j) = &self.job {
             j.cancel.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// After a repair or delete, reads only the titles still marked damaged again.
+    fn recheck_damaged(&mut self) {
+        let Some(root) = self.damaged_for.clone().filter(|_| !self.damaged.is_empty()) else { return };
+        let files: Vec<String> = self.damaged.iter().map(|(f, _)| f.clone()).collect();
+        self.spawn(move |tx| {
+            let still = files
+                .into_iter()
+                .filter(|f| root.join(f).is_file())
+                .filter_map(|f| tiptoi::check_gme(&root.join(&f), |_| true).map(|d| (f, d)))
+                .collect();
+            let _ = tx.send(Msg::Damaged(root, still));
+        });
+    }
+
+    fn damage_of(&self, file: &str) -> Option<&tiptoi::Damage> {
+        let here = self.damaged_for.as_ref().zip(self.pen()).is_some_and(|(d, p)| *d == p.root);
+        self.damaged.iter().find(|(f, _)| here && f == file).map(|(_, d)| d)
     }
 
     pub fn import_files(&mut self, files: Vec<PathBuf>) {
@@ -312,6 +343,7 @@ impl TiptoiUi {
         });
         let wake = self.wake.clone();
         let label = label.to_string();
+        let cat = self.catalog.clone().unwrap_or_default();
         self.spawn(move |tx| {
             let (ptx, prx) = channel::<ProgressEvent>();
             let tx_fwd = tx.clone();
@@ -341,7 +373,7 @@ impl TiptoiUi {
                             Some("cdn.ravensburger.de".into()),
                         );
                         let cached = tiptoi::download_with_progress(&c, p, sink.as_ref(), t, None).await?;
-                        pen.put_verified(&cached, &p.file_name(), sink.as_ref(), t, None)?;
+                        pen.install_title(&cached, p, &cat, sink.as_ref(), t)?;
                         sink.finish(t, true, format!("{} installed", p.name));
                     }
                     let name = list.first().map(|p| p.name.replace('_', " ")).unwrap_or_default();
@@ -392,6 +424,16 @@ impl TiptoiUi {
                     pen.eject()?;
                     Ok("Pen ejected, safe to unplug".into())
                 }
+                Job::Check => {
+                    let found = pen.check_titles(sink.as_ref(), tid)?;
+                    let n = found.len();
+                    let _ = tx.send(Msg::Damaged(pen.root.clone(), found));
+                    Ok(match n {
+                        0 => tf!("All {} titles are fine", "Alle {} Titel sind in Ordnung", pen.installed().len()),
+                        1 => t("1 damaged title found", "1 beschädigter Titel gefunden").into(),
+                        n => tf!("{n} damaged titles found", "{n} beschädigte Titel gefunden"),
+                    })
+                }
             })();
             match &res {
                 Ok(m) => sink.finish(tid, true, m.clone()),
@@ -408,6 +450,7 @@ impl TiptoiUi {
             match m {
                 Msg::Pens(p) => {
                     self.polling = false;
+                    self.polled = true;
                     for pen in &p {
                         if self.seen_recorded.insert(pen.root.clone()) {
                             tiptoi::record_tiptoi_seen(pen, None);
@@ -478,8 +521,13 @@ impl TiptoiUi {
                         }
                     }
                 }
+                Msg::Damaged(root, list) => {
+                    self.damaged = list;
+                    self.damaged_for = Some(root);
+                }
                 Msg::Done(r) => {
                     self.job = None;
+                    self.recheck_damaged();
                     self.banner = Some(match r {
                         Ok(m) => (true, m, Instant::now()),
                         Err(e) => (false, e, Instant::now()),
@@ -505,11 +553,15 @@ impl TiptoiUi {
         let Some(cat) = &self.catalog else {
             return Vec::new();
         };
-        self.titles
+        let mut v: Vec<Product> = self
+            .titles
             .iter()
             .filter(|i| i.outdated(cat))
             .filter_map(|i| cat.match_installed(i).cloned())
-            .collect()
+            .collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v.dedup_by(|a, b| a.name == b.name);
+        v
     }
 
     // ------------------------------------------------------------ sidebar
@@ -609,7 +661,7 @@ impl TiptoiUi {
                                 .size(11.5)
                                 .color(p.muted),
                         );
-                        if let Some((total, free)) = pen.space() {
+                        if let Some((total, free)) = pen.space_at_open {
                             let used = total.saturating_sub(free);
                             let frac = if total > 0 { used as f32 / total as f32 } else { 0.0 };
                             ui.add_space(4.0);
@@ -762,7 +814,7 @@ impl TiptoiUi {
                         ))
                         .color(p.muted),
                     );
-                    if let Some((total, free)) = pen.space() {
+                    if let Some((total, free)) = pen.space_at_open {
                         let used = total.saturating_sub(free) as f32 / total.max(1) as f32;
                         ui.add(
                             egui::ProgressBar::new(used)
@@ -777,6 +829,13 @@ impl TiptoiUi {
                     }
                     if ui.add_enabled(!busy, egui::Button::new(t("Back up", "Sichern"))).clicked() {
                         self.start(t("Backing up the pen", "Sichere den Stift"), Job::Backup(self.backup_dir.clone()));
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(t("Check titles", "Titel prüfen")))
+                        .on_hover_text(t("Reads every title and finds cut-off or damaged files", "Liest alle Titel und findet abgeschnittene oder beschädigte Dateien"))
+                        .clicked()
+                    {
+                        self.start(t("Checking titles", "Prüfe Titel"), Job::Check);
                     }
                     if ui.add_enabled(!busy, egui::Button::new(t("Import .gme…", ".gme importieren…"))).clicked()
                         && let Some(files) = rfd::FileDialog::new()
@@ -822,6 +881,55 @@ impl TiptoiUi {
             ui.label(egui::RichText::new(t("No titles on this pen yet. Pick some in the tiptoi catalog or drop .gme files here.", "Noch keine Titel auf dem Stift. Im tiptoi-Katalog aussuchen oder .gme-Dateien hierher ziehen.")).color(p.muted));
             return;
         }
+        let broken: Vec<(String, Option<Product>)> = self
+            .titles
+            .iter()
+            .filter(|t| self.damage_of(&t.file).is_some())
+            .map(|t| (t.file.clone(), self.catalog.as_ref().and_then(|c| c.match_installed(t)).cloned()))
+            .collect();
+        if !broken.is_empty() {
+            let fixable: Vec<Product> = broken.iter().filter_map(|(_, k)| k.clone()).collect();
+            let mut fix_all = false;
+            egui::Frame::NONE
+                .fill(p.danger_soft)
+                .stroke(egui::Stroke::new(1.0_f32, p.danger.linear_multiply(0.5)))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(if broken.len() == 1 {
+                                t(
+                                    "1 damaged title: the pen cannot play it. Download it again or delete it.",
+                                    "1 beschädigter Titel: Der Stift kann ihn nicht abspielen. Neu laden oder löschen.",
+                                )
+                                .to_string()
+                            } else {
+                                tf!(
+                                    "{} damaged titles: the pen cannot play them. Download them again or delete them.",
+                                    "{} beschädigte Titel: Der Stift kann sie nicht abspielen. Neu laden oder löschen.",
+                                    broken.len()
+                                )
+                            })
+                            .color(p.danger)
+                            .strong(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !fixable.is_empty()
+                                && ui
+                                    .add_enabled(!busy, primary_button(p, &tf!("Download all again ({})", "Alle neu laden ({})", fixable.len())))
+                                    .clicked()
+                            {
+                                fix_all = true;
+                            }
+                        });
+                    });
+                });
+            if fix_all {
+                self.start(t("Downloading damaged titles again", "Lade beschädigte Titel neu"), Job::Update(fixable));
+            }
+            ui.add_space(8.0);
+        }
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.pen_query)
@@ -847,22 +955,28 @@ impl TiptoiUi {
             .filter(|t| crate::search::matches(&pq, t.stem()))
             .map(|t| (t.clone(), cat.as_ref().and_then(|c| c.match_installed(t)).cloned()))
             .collect();
+        let damage: HashMap<String, tiptoi::Damage> = items
+            .iter()
+            .filter_map(|(t, _)| self.damage_of(&t.file).map(|d| (t.file.clone(), d.clone())))
+            .collect();
         let mut act: Option<Act> = None;
         let confirm = &mut self.confirm_delete;
         let articles = self.articles.as_ref();
         let mut title_ui = |ui: &mut egui::Ui, (t, known): &(Installed, Option<Product>), card_w: Option<f32>| {
             let name = known.as_ref().map(|k| k.name.as_str()).unwrap_or(t.stem());
             let key = cover_key(articles, covers, name);
-            let outdated = title_outdated(t, cat.as_ref());
+            let broken = damage.get(&t.file);
+            // A damaged title is fixed by downloading it again, like an update.
+            let outdated = title_outdated(t, cat.as_ref()) || (broken.is_some() && known.is_some());
             let sub = format!("{} · {}", category_label(t, known.as_ref()), human(t.size));
             let mut buttons = |ui: &mut egui::Ui| {
-                if let Some(a) = title_buttons(ui, p, t, known.as_ref(), outdated, busy, confirm) {
+                if let Some(a) = title_buttons(ui, p, t, known.as_ref(), outdated, broken.is_some(), busy, confirm) {
                     act = Some(a);
                 }
             };
             match card_w {
                 Some(w) => covers::card(ui, p, covers, &key, (&display_title(t), &sub), w, |ui| {
-                    status_pills(ui, p, t, known.as_ref(), outdated, cat.is_some());
+                    status_pills(ui, p, t, known.as_ref(), outdated, broken, cat.is_some());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| buttons(ui));
                 }),
                 None => covers::row(
@@ -873,7 +987,7 @@ impl TiptoiUi {
                     &display_title(t),
                     |ui| {
                         ui.label(egui::RichText::new(&sub).size(11.5).color(p.muted));
-                        status_pills(ui, p, t, known.as_ref(), outdated, cat.is_some());
+                        status_pills(ui, p, t, known.as_ref(), outdated, broken, cat.is_some());
                     },
                     |ui| buttons(ui),
                 ),
@@ -957,13 +1071,20 @@ impl TiptoiUi {
         let active_pen = self.pen().cloned();
         let have_pen = active_pen.is_some();
         let supports_create = active_pen.as_ref().is_none_or(|x| x.log.rev.supports_create());
+        // Product name -> the first installed title it matches, worked out once per frame.
+        let mut on_pen: HashMap<&str, &Installed> = HashMap::new();
+        for t in &self.titles {
+            if let Some(m) = cat.match_installed(t) {
+                on_pen.entry(m.name.as_str()).or_insert(t);
+            }
+        }
         // (product, installed title if any, outdated)
         let rows: Vec<(Product, bool, bool)> = cat
             .search(&self.query)
             .into_iter()
             .filter(|pr| self.category == "All" || pr.category() == self.category)
             .filter_map(|pr| {
-                let on = self.titles.iter().find(|t| cat.match_installed(t).is_some_and(|m| m.name == pr.name));
+                let on = on_pen.get(pr.name.as_str());
                 let outdated = on.is_some_and(|t| t.date().is_some_and(|d| d < pr.version.as_str()));
                 let keep = match self.filter {
                     Filter::All => true,
@@ -1242,9 +1363,24 @@ fn pretty_date(d: &str) -> String {
     }
 }
 
-fn status_pills(ui: &mut egui::Ui, p: &Palette, item: &Installed, known: Option<&Product>, outdated: bool, have_cat: bool) {
+#[allow(clippy::too_many_arguments)]
+fn status_pills(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    item: &Installed,
+    known: Option<&Product>,
+    outdated: bool,
+    damage: Option<&tiptoi::Damage>,
+    have_cat: bool,
+) {
     if let Some(d) = item.date() {
         pill(ui, &pretty_date(d), p.muted, p.surface_alt);
+    }
+    if let Some(d) = damage {
+        ui.scope(|ui| pill(ui, t("Damaged", "Beschädigt"), p.danger, p.danger_soft))
+            .response
+            .on_hover_text(d.describe());
+        return;
     }
     match known {
         Some(k) if outdated => pill(ui, &tf!("New: {}", "Neu: {}", pretty_date(&k.version)), p.warn, p.warn_soft),
@@ -1255,12 +1391,14 @@ fn status_pills(ui: &mut egui::Ui, p: &Palette, item: &Installed, known: Option<
 }
 
 /// Remove (with confirmation) and, for outdated titles, Update. Right-to-left layouts.
+#[allow(clippy::too_many_arguments)]
 fn title_buttons(
     ui: &mut egui::Ui,
     p: &Palette,
     item: &Installed,
     known: Option<&Product>,
     outdated: bool,
+    damaged: bool,
     busy: bool,
     confirm: &mut Option<String>,
 ) -> Option<Act> {
@@ -1271,7 +1409,7 @@ fn title_buttons(
         }
         if let (Some(k), true) = (known, outdated)
             && confirm.as_deref() != Some(item.file.as_str())
-            && ui.add(primary_button(p, t("Update", "Aktualisieren"))).clicked()
+            && ui.add(primary_button(p, if damaged { t("Download again", "Neu laden") } else { t("Update", "Aktualisieren") })).clicked()
         {
             act = Some(Act::Update(k.clone()));
         }

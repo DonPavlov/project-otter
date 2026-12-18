@@ -11,7 +11,7 @@ Fast, single-binary Rust desktop GUI and CLI manager for optical reading pens. W
 - **Unified catalog**: browse, search, filter, install, and update books from both Tessloff's media server and Kondoo Verlag in one interface, plus drag-and-drop import for local `.kii` / `.zip` books and `.mp3` / `.wav` audio.
 - **Fast verified transfers**: 4 parallel resumable HTTP Range connections written directly at offset with SHA-256 / MD5 / CRC32 verification, local caching (`~/.cache/otter`), SSD-first ZIP extraction, paced USB flash flushing, and end-to-end pen SHA-256 verification before atomic rename.
 - **Updates & self-update**: manages book updates, requested titles (`TBD.TXT`), firmware/image updates, and verified HTTPS + SHA-256 self-updates (`otter self-update`).
-- **tiptoi pens**: a separate store for tiptoi pens (switch at the top of the sidebar): titles on the pen with update status, the public title catalog, install/update/remove, import of local `.gme` files, junk cleanup, whole-pen backups and restore, and firmware staging only for the pen's own hardware revision. Several connected pens of both kinds show up in one list. See [ADR 0014](docs/adr/0014-tiptoi-pen-support.md).
+- **tiptoi pens**: a separate store for tiptoi pens (switch at the top of the sidebar): titles on the pen with update status, the public title catalog, install/update/remove, import of local `.gme` files, a check that finds damaged titles (download again or delete), junk cleanup, whole-pen backups and restore, and firmware staging only for the pen's own hardware revision. Several connected pens of both kinds show up in one list. See [ADR 0014](docs/adr/0014-tiptoi-pen-support.md).
 - **Privacy & safety**: no telemetry (error reports only with consent, see below), `settings.ini` is never modified, Bluetooth links strictly allow `http(s)://`, and `otter clean` removes macOS/Windows filesystem junk.
 
 ## Build
@@ -35,13 +35,28 @@ The release workflow builds native Windows, macOS and Linux binaries on CI.
 
 ### Tests
 ```bash
-cargo test                                   # unit tests + CLI tests against fake pens
+tools/test-all.sh            # everything below, as CI runs it (--no-wine, --record)
+cargo test                   # unit tests, GUI tests (headless) and CLI tests against fake pens
 CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine \
   cargo test --target x86_64-pc-windows-gnu  # the Windows build, under Wine
+python3 tools/gui-mcp/otter_gui_mcp.py smoke all --record   # the real app, clicked through
 ```
-The tests run offline and never touch your own settings, cache or logs: the CLI tests point
-`OTTER_HOME` (which moves Otter's config and cache folders) at a temporary folder. CI runs them on
-Linux for every push; Windows runs under Wine on Linux; **Run workflow** on the CI action adds macOS (Intel).
+The tests run offline and never touch your own pens, settings, cache or logs: they point
+`OTTER_HOME` (Otter's config and cache folders) at a temporary folder, `OTTER_MOUNTS` makes Otter
+see only fake pens, and every address but a local test server goes to a dead proxy.
+
+- **GUI tests** (`src/gui/tests.rs`) run the real window code without a screen and click it by
+  label: tiptoi update, covers, umlaut search, pen switching, language.
+- **Smoke test** starts the real binary on a virtual screen (Xvfb), clicks through it via its
+  accessibility tree, and checks what it writes to the fake pen. The Windows build runs the same
+  way under Wine, read by OCR; a magenta test cover checks that covers are drawn. `--record`
+  films it.
+- **MCP server** `otter-gui` (`.mcp.json`): the same harness as tools for an AI agent, to open
+  the app, click, type, read the screen and check the pen.
+
+CI runs the tests, the GUI smoke test and the Windows build under Wine for every push and keeps
+screenshots and videos as artifacts; **Run workflow** on the CI action adds macOS (Intel). See
+[ADR 0015](docs/adr/0015-automated-gui-tests.md).
 
 ## Install
 
@@ -52,6 +67,12 @@ Installs for the current user, no root needed: the binary goes to `~/.local/bin/
 ./tools/install.sh ~/Downloads/otter-linux-x86_64   # or install a downloaded release
 ./tools/install.sh --uninstall             # remove it again (settings and cache are kept)
 ```
+Or take the AppImage from the releases page: one file, nothing to install, updates itself.
+```bash
+chmod +x otter-linux-x86_64.AppImage && ./otter-linux-x86_64.AppImage
+```
+Build it yourself with `tools/build-appimage.sh` (writes `target/otter-linux-x86_64.AppImage`).
+
 If the pen is plugged in but not mounted (KDE, for example, does not automount by default), Otter mounts it through udisks itself.
 
 ### Windows / macOS
@@ -88,6 +109,7 @@ otter tiptoi catalog bauernhof    # search the catalog (--category, --refresh)
 otter tiptoi add "WWW Bauernhof"  # install by name or id
 otter tiptoi import title.gme     # copy a local .gme onto the pen
 otter tiptoi update               # update every outdated title
+otter tiptoi check                # find damaged titles (--redownload, --delete to fix them)
 otter tiptoi clean --yes          # remove OS junk and leftover .part files
 otter tiptoi backup               # back up the whole pen (--dir to choose where)
 otter tiptoi restore <backup>     # put missing titles back (--replace to overwrite)

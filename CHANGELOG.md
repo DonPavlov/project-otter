@@ -13,6 +13,9 @@ All notable changes to Project Otter. Versions follow [semantic versioning](http
 - The same commands on the command line: `otter tiptoi ...`.
 
 - tiptoi titles show their cover pictures.
+- **Check titles** on a tiptoi pen reads every title and finds files that were cut off or damaged (the pen cannot play them). Download them again with one click, or delete them. Also `otter tiptoi check`.
+- Downloaded and imported tiptoi titles are checked the same way before they go onto the pen.
+- Linux: an **AppImage** on the releases page. One file, no install, updates itself.
 - Otter speaks German. English can be chosen under **Gerät & Updates → Sprache / Language**; the command line stays English.
 
 ### Changed
@@ -23,6 +26,21 @@ All notable changes to Project Otter. Versions follow [semantic versioning](http
 
 ### Fixed
 - Clicking on the text of a card or menu entry works again (it used to select the text instead).
+- With two BOOKii pens connected, the one you picked stays picked after an install or **Rescan**.
+- Starting with both kinds of pens plugged in no longer switches to the other store by itself.
+- A tiptoi title that does not fit on the pen is refused before writing, not halfway through.
+- Updating a tiptoi title stored under another file name replaces it instead of adding a second copy.
+- tiptoi firmware for another language is never offered (a French pen gets no German firmware).
+- A backup cut off halfway is not offered for restoring; titles from backups without a manifest are checked first.
+- Odd characters in catalog links, firmware names or a pen's serial can no longer crash Otter or write outside its folders.
+- The tiptoi screens no longer read the pen while drawing, so a slow pen cannot freeze the window.
+- The tiptoi catalog stays fast with many titles on the pen; covers use less memory.
+- Eject on Linux no longer gets undone by Otter mounting the pen again.
+- Remaining English task names in the German interface are translated.
+
+### Tests
+- The window is now tested automatically: the real app clicked through on a virtual screen, on Linux and as the Windows build under Wine, against fake pens. Runs on every push ([ADR 0015](docs/adr/0015-automated-gui-tests.md)).
+- Otter supports screen readers (accessibility tree via AccessKit).
 
 ## 0.2.8 (2026-12-11)
 
