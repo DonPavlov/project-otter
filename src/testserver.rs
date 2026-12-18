@@ -5,13 +5,16 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 #[derive(Default)]
 struct State {
     files: HashMap<String, (Vec<u8>, String)>,
     /// Path -> (GETs still to cut, bytes sent before cutting).
     cuts: HashMap<String, (usize, usize)>,
+    /// Path -> gate that holds GET responses until released.
+    holds: HashMap<String, Arc<(Mutex<bool>, Condvar)>>,
     /// Every GET: path and the first byte asked for.
     gets: Vec<(String, u64)>,
     body_bytes: u64,
@@ -55,6 +58,27 @@ impl Server {
     /// The next `times` GETs of `path` stop after `after` bytes of the body.
     pub fn cut(&self, path: &str, times: usize, after: usize) {
         self.state.lock().unwrap().cuts.insert(path.into(), (times, after));
+    }
+
+    /// Holds GET responses for `path` until `release(path)` is called (max 15 s).
+    #[allow(dead_code)]
+    pub fn hold(&self, path: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .holds
+            .insert(path.into(), Arc::new((Mutex::new(false), Condvar::new())));
+    }
+
+    /// Releases GET responses previously held for `path`.
+    #[allow(dead_code)]
+    pub fn release(&self, path: &str) {
+        let gate = self.state.lock().unwrap().holds.remove(path);
+        if let Some(gate) = gate {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
     }
 
     /// First byte of every GET of `path` so far.
@@ -112,7 +136,7 @@ fn serve(conn: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     } else {
         format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nETag: {etag}\r\nConnection: close\r\n\r\n")
     };
-    let send = {
+    let (send, gate) = {
         let mut st = state.lock().unwrap();
         st.gets.push((path.clone(), start));
         let send = match st.cuts.get_mut(&path) {
@@ -123,8 +147,23 @@ fn serve(conn: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
             _ => slice.len(),
         };
         st.body_bytes += send as u64;
-        send
+        (send, st.holds.get(&path).cloned())
     };
+    if let Some(gate) = gate {
+        let (lock, cv) = &*gate;
+        let mut open = lock.lock().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !*open {
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let (guard, res) = cv.wait_timeout(open, left).unwrap();
+            open = guard;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
     out.write_all(head.as_bytes())?;
     out.write_all(&slice[..send])?;
     out.flush()?;

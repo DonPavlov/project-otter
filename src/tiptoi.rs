@@ -1121,6 +1121,7 @@ impl TiptoiPen {
             bail!("refusing to delete protected title '{file}'");
         }
         self.require_live()?;
+        let _lock = crate::pen::write_lock(&self.root);
         let _guard = crate::pen::Pen::write_guard(&self.root)
             .map_err(|e| anyhow::anyhow!("making pen writable: {e}"))?;
         let target = crate::pen::find_ci(&self.root, file);
@@ -1184,6 +1185,8 @@ impl TiptoiPen {
         let total = fs::metadata(src)?.len();
         let src_sha = checksum::sha256_file(src)?;
 
+        // Under the lock, so writes of other jobs are already counted.
+        let _lock = crate::pen::write_lock(&self.root);
         if let Some((_, free)) = self.space() {
             // Cluster-round peak usage: old file remains until rename finishes.
             let needed = round_to_cluster(&self.root, total);
@@ -1195,7 +1198,6 @@ impl TiptoiPen {
                 );
             }
         }
-
         let _guard = crate::pen::Pen::write_guard(&self.root)
             .map_err(|e| anyhow::anyhow!("making pen writable: {e}"))?;
         let part = self.root.join(format!("{file}.part"));
@@ -1316,6 +1318,7 @@ impl TiptoiPen {
             return Ok((0, 0));
         }
         self.require_live()?;
+        let _lock = crate::pen::write_lock(&self.root);
         let _guard = crate::pen::Pen::write_guard(&self.root)
             .map_err(|e| anyhow::anyhow!("making pen writable: {e}"))?;
         let mut count = 0usize;
@@ -1619,6 +1622,58 @@ pub async fn download_with_progress(
     Ok(target)
 }
 
+/// Installs titles as a pipeline: up to `parallel` downloads at once while one verified write at a
+/// time puts the finished ones on the pen. Titles sent on `more` join the run. Keys are file names.
+pub async fn install_many(
+    client: &reqwest::Client,
+    pen: &TiptoiPen,
+    cat: &Catalog,
+    first: Vec<Product>,
+    more: Option<tokio::sync::mpsc::UnboundedReceiver<Product>>,
+    parallel: usize,
+    sink: std::sync::Arc<dyn ProgressSink>,
+) -> crate::pipeline::Outcome {
+    use crate::lang::tf;
+    let fetch = {
+        let (client, sink) = (client.clone(), sink.clone());
+        move |p: Product| {
+            let (client, sink) = (client.clone(), sink.clone());
+            async move {
+                let t = sink.start(
+                    tf!("Downloading {}", "Lade {}", p.name.replace('_', " ")),
+                    0,
+                    Phase::Connecting,
+                    crate::progress::url_host(&p.url),
+                );
+                let open = crate::progress::Unfinished::new(&sink, t);
+                let r = download_with_progress(&client, &p, sink.as_ref(), t, None).await;
+                open.done();
+                sink.finish(t, r.is_ok(), r.as_ref().map(|_| "downloaded".to_string()).unwrap_or_else(|e| format!("{e:#}")));
+                r.map(|path| (p, path))
+            }
+        }
+    };
+    let write = {
+        let (pen, cat, sink) = (pen.clone(), cat.clone(), sink.clone());
+        move |(p, path): (Product, PathBuf)| {
+            if sink.is_cancelled() {
+                bail!("cancelled");
+            }
+            let t = sink.start(
+                tf!("Writing {} to the pen", "Schreibe {} auf den Stift", p.name.replace('_', " ")),
+                0,
+                Phase::WritingToPen,
+                None,
+            );
+            let r = pen.install_title(&path, &p, &cat, sink.as_ref(), t);
+            sink.finish(t, r.is_ok(), r.as_ref().map(|_| "written".to_string()).unwrap_or_else(|e| format!("{e:#}")));
+            r
+        }
+    };
+    let s = sink.clone();
+    crate::pipeline::run(first, more, parallel, |p| p.file_name(), move || s.is_cancelled(), fetch, write).await
+}
+
 // ---------------------------------------------------------------- known-pens registry
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1753,35 +1808,18 @@ pub fn backup_with_progress(
     let mut files = Vec::new();
     collect(&pen.root, &pen.root, &mut files)?;
     let total: u64 = files.iter().map(|(_, s)| *s).sum();
-    sink.set_phase(task_id, Phase::WritingToPen);
+    sink.set_phase(task_id, Phase::ReadingPen);
     sink.set_len(task_id, total);
     sink.set_pos(task_id, 0);
-
-    let mut manifest_entries = Vec::with_capacity(files.len());
-    for (rel, size) in &files {
-        let src = pen.root.join(rel);
-        let to = dest.join(rel);
-        if let Some(d) = to.parent() {
-            fs::create_dir_all(d)?;
+    // A cancelled or failed backup leaves nothing behind.
+    let res = copy_snapshot(pen, &files, &dest, prev.as_ref().zip(prev_manifest.as_ref()), sink, task_id);
+    let manifest_entries = match res {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&dest);
+            return Err(e);
         }
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let sha = checksum::sha256_file(&src)?;
-        let linked = prev.as_ref().zip(prev_manifest.as_ref()).is_some_and(|(pdir, pm)| {
-            pm.entries.iter().any(|e| e.rel == rel_str && e.size == *size && e.sha256 == sha)
-                && pdir.join(rel).is_file()
-                && fs::hard_link(pdir.join(rel), &to).is_ok()
-        });
-        if !linked {
-            fs::copy(&src, &to).with_context(|| format!("copying {}", rel.display()))?;
-        }
-        manifest_entries.push(BackupFile {
-            rel: rel_str,
-            size: *size,
-            sha256: sha,
-        });
-        sink.inc(task_id, *size);
-    }
-
+    };
     let created = chrono::Local::now().to_rfc3339();
     let manifest = BackupManifest {
         serial: pen.log.serial.clone(),
@@ -1798,6 +1836,63 @@ pub fn backup_with_progress(
     fs::rename(&dest, &done)?;
     record_tiptoi_seen(pen, Some(created));
     Ok(done)
+}
+
+/// Copies the pen's files into `dest` (hard links for files unchanged since `prev`), cancellable
+/// between 1 MiB chunks. Returns the manifest entries.
+fn copy_snapshot(
+    pen: &TiptoiPen,
+    files: &[(PathBuf, u64)],
+    dest: &Path,
+    prev: Option<(&PathBuf, &BackupManifest)>,
+    sink: &dyn ProgressSink,
+    task_id: TaskId,
+) -> Result<Vec<BackupFile>> {
+    let mut entries = Vec::with_capacity(files.len());
+    for (rel, size) in files {
+        if sink.is_cancelled() {
+            bail!("cancelled");
+        }
+        let src = pen.root.join(rel);
+        let to = dest.join(rel);
+        if let Some(d) = to.parent() {
+            fs::create_dir_all(d)?;
+        }
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        // One pass over the pen: hash while copying; an unchanged file then becomes a hard link.
+        let sha = {
+            use sha2::Digest;
+            let mut r = fs::File::open(&src).with_context(|| format!("reading {}", rel.display()))?;
+            let mut w = fs::File::create(&to)?;
+            let mut hasher = sha2::Sha256::new();
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                if sink.is_cancelled() {
+                    bail!("cancelled");
+                }
+                let n = r.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+                w.write_all(&buf[..n])?;
+                sink.inc(task_id, n as u64);
+            }
+            w.sync_all()?;
+            hasher.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        if let Some((pdir, pm)) = prev
+            && pm.entries.iter().any(|e| e.rel == rel_str && e.size == *size && e.sha256 == sha)
+            && pdir.join(rel).is_file()
+        {
+            let tmp = to.with_extension("otter-link");
+            if fs::hard_link(pdir.join(rel), &tmp).is_ok() {
+                fs::rename(&tmp, &to)?;
+            }
+        }
+        entries.push(BackupFile { rel: rel_str, size: *size, sha256: sha });
+    }
+    Ok(entries)
 }
 
 const PARTIAL: &str = ".partial";
@@ -2196,9 +2291,10 @@ Items._id,Items._version,Items._url,Items._fileName\r\n\
 
         let bk_root = t.path().join("bk");
         let b1 = backup_with_progress(&pen, &bk_root, &sink, tid).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let prev = bk_root.join("PEN1/20000101-000000");
+        fs::rename(&b1, &prev).unwrap();
         let b2 = backup_with_progress(&pen, &bk_root, &sink, tid).unwrap();
-        assert_ne!(b1, b2);
+        assert_ne!(prev, b2);
         assert!(b2.join("Weltkarte.gme").is_file());
 
         // Restore missing after delete.
@@ -2207,5 +2303,46 @@ Items._id,Items._version,Items._url,Items._fileName\r\n\
         let restored = restore_with_progress(&pen, &b2, false, &sink, tid).unwrap();
         assert_eq!(restored, vec!["Weltkarte.gme"]);
         assert_eq!(fs::read(pen_dir.join("Weltkarte.gme")).unwrap(), payload);
+    }
+
+    #[test]
+    fn backup_reads_pen_and_cancels_cleanly() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        struct Sink {
+            phases: Mutex<Vec<Phase>>,
+            bytes: AtomicU64,
+            cancel: AtomicBool,
+        }
+        impl ProgressSink for Sink {
+            fn emit(&self, ev: crate::progress::ProgressEvent) {
+                match ev {
+                    crate::progress::ProgressEvent::Phase { phase, .. } => self.phases.lock().unwrap().push(phase),
+                    crate::progress::ProgressEvent::Advance { delta, .. }
+                        if self.bytes.fetch_add(delta, Ordering::Relaxed) + delta >= (1 << 20) =>
+                    {
+                        self.cancel.store(true, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+            fn is_cancelled(&self) -> bool { self.cancel.load(Ordering::Relaxed) }
+        }
+        let t = tempfile::tempdir().unwrap();
+        let pen_dir = t.path().join("pen");
+        fs::create_dir_all(&pen_dir).unwrap();
+        fs::write(pen_dir.join("Big.gme"), vec![0x42u8; 2 << 20]).unwrap();
+        let pen = TiptoiPen {
+            root: pen_dir,
+            log: PenLog { serial: "PEN2".into(), rev: PenRev::Rev3, ..Default::default() },
+            fw_target: String::new(),
+            space_at_open: None,
+        };
+        let bk_root = t.path().join("bk");
+        let sink = Sink { phases: Mutex::default(), bytes: AtomicU64::new(0), cancel: AtomicBool::new(false) };
+        assert!(backup_with_progress(&pen, &bk_root, &sink, crate::progress::next_task_id()).is_err());
+        let phases = sink.phases.lock().unwrap();
+        assert!(phases.contains(&Phase::ReadingPen) && !phases.contains(&Phase::WritingToPen), "{phases:?}");
+        assert!(fs::read_dir(bk_root.join("PEN2")).into_iter().flatten().next().is_none());
     }
 }

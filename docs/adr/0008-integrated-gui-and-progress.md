@@ -14,9 +14,12 @@ native desktop interface alongside the CLI.
   navigation rail, card/grid layouts, lazy cover decoding, drag-and-drop import (`.kii`/`.zip`/
   `.mp3`/`.wav`), and off-thread USB hot-plug polling.
 - Use a UI-agnostic `ProgressSink` (`src/progress.rs`) carrying explicit transfer phases
-  (`Connecting`, `FetchingCatalog`, `CheckingSizes`, `Downloading { segments }`, `ExtractingZip`,
-  `Verifying`, `WritingToPen`, `FlushingFlash`, `Retrying`, `Done`, `Failed`, `Cancelled`) plus
-  cooperative per-job and per-MID cancellation.
+  (`Connecting`, `FetchingCatalog`, `CheckingSizes`, `Downloading { segments }`, `Joining`,
+  `ExtractingZip`, `Verifying`, `ReadingPen`, `WritingToPen`, `FlushingFlash`, `Retrying`, `Done`,
+  `Failed`, `Cancelled`) plus cooperative per-job and per-MID cancellation. `Verifying` covers both
+  CRC32 and SHA-256 checks; `ReadingPen` is used for backups so read-only copies never say "writing
+  to pen".
+- UI strings support English and German (`src/lang.rs`).
 
 ## Consequences
 - Zero UI freezes: all network, disk, cover decoding, drive polling, and BLE work runs on a

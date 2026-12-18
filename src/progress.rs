@@ -24,6 +24,8 @@ pub enum Phase {
     Joining,
     ExtractingZip,
     Verifying,
+    /// Copying from the pen (backups): the pen is only read.
+    ReadingPen,
     WritingToPen,
     FlushingFlash,
     Retrying {
@@ -50,7 +52,8 @@ impl Phase {
             Phase::Downloading { .. } => t("downloading", "lade").into(),
             Phase::Joining => t("joining segments", "füge zusammen").into(),
             Phase::ExtractingZip => t("extracting zip", "entpacke zip").into(),
-            Phase::Verifying => t("verifying CRC", "prüfe CRC").into(),
+            Phase::Verifying => t("verifying", "prüfe").into(),
+            Phase::ReadingPen => t("reading the pen", "lese vom Stift").into(),
             Phase::WritingToPen => t("writing to pen", "schreibe auf den Stift").into(),
             Phase::FlushingFlash => t("flushing pen flash (fsync)", "schreibe Puffer (fsync)").into(),
             Phase::Retrying {
@@ -119,6 +122,32 @@ pub trait ProgressSink: Send + Sync {
     fn is_cancelled(&self) -> bool;
     fn is_mid_cancelled(&self, _mid: &str) -> bool {
         false
+    }
+}
+
+/// Marks a started task failed if dropped while still open: a download aborted on cancel must not
+/// stay "running" in the GUI. Call `done` once the task was finished the normal way.
+pub struct Unfinished {
+    sink: std::sync::Arc<dyn ProgressSink>,
+    id: TaskId,
+    open: bool,
+}
+
+impl Unfinished {
+    pub fn new(sink: &std::sync::Arc<dyn ProgressSink>, id: TaskId) -> Self {
+        Unfinished { sink: sink.clone(), id, open: true }
+    }
+
+    pub fn done(mut self) {
+        self.open = false;
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if self.open {
+            self.sink.finish(self.id, false, "cancelled");
+        }
     }
 }
 

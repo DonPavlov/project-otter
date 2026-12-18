@@ -350,17 +350,16 @@ pub fn status(
 
 /// Downloads the zip to cache, extracts and CRC32-verifies locally on SSD first,
 /// then streams verified files cleanly to the pen without stalling on USB flash.
-pub async fn install(
-    pen: &Pen,
-    api: &Client,
-    item: &Item,
-    keep_cache: bool,
-    sink: Arc<dyn ProgressSink>,
-) -> Result<()> {
-    install_in(pen, api, item, keep_cache, sink, crate::sync::cache_dir()).await
+/// A book downloaded, unpacked and CRC-checked in the cache, ready for the pen.
+pub struct Prepared {
+    item: Item,
+    zip_path: std::path::PathBuf,
+    extract_dir: std::path::PathBuf,
+    extracted_files: Vec<(std::path::PathBuf, String)>,
 }
 
 /// `install`, downloading and unpacking in `cache`.
+#[cfg(test)]
 async fn install_in(
     pen: &Pen,
     api: &Client,
@@ -369,6 +368,13 @@ async fn install_in(
     sink: Arc<dyn ProgressSink>,
     cache: std::path::PathBuf,
 ) -> Result<()> {
+    let ready = prepare(api, item, sink.clone(), &cache).await?;
+    let pen = pen.clone();
+    tokio::task::spawn_blocking(move || write_prepared(&pen, ready, keep_cache, sink.as_ref())).await?
+}
+
+/// Download, unpack and verify locally (no pen involved, so several can run at once).
+pub async fn prepare(api: &Client, item: &Item, sink: Arc<dyn ProgressSink>, cache: &std::path::Path) -> Result<Prepared> {
     let lm_hash = crc32fast::hash(item.last_modified.as_bytes());
     let zip_path = cache.join(format!("kondoo_{}_{lm_hash:08x}.zip", item.mid));
     let dl_id = sink.start(
@@ -377,7 +383,8 @@ async fn install_in(
         Phase::Connecting,
         url_host(&item.url),
     );
-    match api
+    let open = crate::progress::Unfinished::new(&sink, dl_id);
+    let got = api
         .download(
             &item.url,
             &zip_path,
@@ -386,8 +393,9 @@ async fn install_in(
             None,
             sink.as_ref(),
         )
-        .await
-    {
+        .await;
+    open.done();
+    match got {
         Ok(_) => sink.finish(dl_id, true, "downloaded"),
         Err(e) => {
             sink.finish(dl_id, false, format!("{e:#}"));
@@ -395,8 +403,6 @@ async fn install_in(
         }
     }
 
-    let book_dir = pen.book_dir();
-    std::fs::create_dir_all(&book_dir)?;
     let extract_dir = cache.join(format!("extract_{}", item.mid));
     let total: u64 = item.entries.iter().map(|e| e.size).sum();
     let zp = zip_path.clone();
@@ -404,11 +410,13 @@ async fn install_in(
     let mid_owned = item.mid.clone();
     let expected_entries = item.entries.clone();
     let sink_copy = sink.clone();
-    tokio::task::spawn_blocking(move || -> Result<()> {
+    let dir = extract_dir.clone();
+    let extracted_files = tokio::task::spawn_blocking(move || -> Result<Vec<(std::path::PathBuf, String)>> {
+        let extract_dir = dir;
         let _ = std::fs::remove_dir_all(&extract_dir);
         std::fs::create_dir_all(&extract_dir)?;
 
-        // Stage 1: extract & verify CRC32 locally on fast SSD.
+        // Extract & verify CRC32 locally on fast SSD.
         let ext_id = sink_copy.start(
             format!("Unpacking {title}"),
             total,
@@ -479,36 +487,55 @@ async fn install_in(
             }
         }
 
-        // Stage 2: stream verified files sequentially to pen with paced flushes.
-        let copy_res: Result<()> = (|| {
-            for (src, base) in &extracted_files {
-                if sink_copy.is_job_cancelled(Some(&mid_owned)) {
-                    bail!("cancelled");
-                }
-                let dest = book_dir.join(base);
-                let label = if base.ends_with(".kii") {
-                    format!("Copying {title} to the pen")
-                } else if base.ends_with(".png") {
-                    format!("Copying the cover of {title} to the pen")
-                } else {
-                    format!("Copying the book info of {title} to the pen")
-                };
-                let pen_id = sink_copy.start(label, 0, Phase::WritingToPen, None);
-                match crate::sync::copy_to_pen(src, &dest, pen_id, Some(&mid_owned), sink_copy.as_ref()) {
-                    Ok(()) => sink_copy.finish(pen_id, true, "written to pen"),
-                    Err(e) => {
-                        sink_copy.finish(pen_id, false, format!("{e:#}"));
-                        return Err(e);
-                    }
-                }
-            }
-            Ok(())
-        })();
-        let _ = std::fs::remove_dir_all(&extract_dir);
-        copy_res
+        Ok(extracted_files)
     })
     .await??;
+    Ok(Prepared { item: item.clone(), zip_path, extract_dir, extracted_files })
+}
 
+/// Streams a prepared book to the pen, one writer per pen at a time, then marks it done in TBD.TXT.
+pub fn write_prepared(pen: &Pen, ready: Prepared, keep_cache: bool, sink: &dyn ProgressSink) -> Result<()> {
+    let Prepared { item, zip_path, extract_dir, extracted_files } = ready;
+    let (title, mid_owned) = (item.title.clone(), item.mid.clone());
+    let book_dir = pen.book_dir();
+    std::fs::create_dir_all(&book_dir)?;
+    let sink_copy = sink;
+    let _lock = crate::pen::write_lock(&pen.root);
+    // Checked under the lock: other transfers may have filled the pen meanwhile. Old files stay
+    // until each new one is renamed over them, so all new bytes must fit.
+    let need: u64 = extracted_files.iter().filter_map(|(p, _)| p.metadata().ok()).map(|m| m.len()).sum::<u64>() + (8 << 20);
+    if let Some((_, free)) = crate::pen::fs_space(&pen.root)
+        && free < need
+    {
+        let _ = std::fs::remove_dir_all(&extract_dir);
+        bail!("not enough space on the pen for {title}: need {}, free {}", crate::pen::human(need), crate::pen::human(free));
+    }
+    let copy_res: Result<()> = (|| {
+        for (src, base) in &extracted_files {
+            if sink_copy.is_job_cancelled(Some(&mid_owned)) {
+                bail!("cancelled");
+            }
+            let dest = book_dir.join(base);
+            let label = if base.ends_with(".kii") {
+                format!("Copying {title} to the pen")
+            } else if base.ends_with(".png") {
+                format!("Copying the cover of {title} to the pen")
+            } else {
+                format!("Copying the book info of {title} to the pen")
+            };
+            let pen_id = sink_copy.start(label, 0, Phase::WritingToPen, None);
+            match crate::sync::copy_to_pen(src, &dest, pen_id, Some(&mid_owned), sink_copy) {
+                Ok(()) => sink_copy.finish(pen_id, true, "written to pen"),
+                Err(e) => {
+                    sink_copy.finish(pen_id, false, format!("{e:#}"));
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&extract_dir);
+    copy_res?;
     pen.remove_from_tbd(&item.mid)?;
     if !keep_cache {
         let _ = std::fs::remove_file(&zip_path);

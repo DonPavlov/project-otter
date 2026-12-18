@@ -667,7 +667,20 @@ pub async fn run(
     keep_cache: bool,
     sink: Arc<dyn ProgressSink>,
 ) -> Result<usize> {
-    run_with_cache(pen, api, jobs, parallel, keep_cache, sink, cache_dir()).await
+    let slots = Arc::new(tokio::sync::Semaphore::new(parallel.max(1)));
+    run_with_slots(pen, api, jobs, slots, keep_cache, sink).await
+}
+
+/// Same as `run`, sharing a download semaphore across multiple active runs.
+pub async fn run_with_slots(
+    pen: &Pen,
+    api: &Client,
+    jobs: Vec<Job>,
+    slots: Arc<tokio::sync::Semaphore>,
+    keep_cache: bool,
+    sink: Arc<dyn ProgressSink>,
+) -> Result<usize> {
+    run_with_cache(pen, api, jobs, slots, keep_cache, sink, cache_dir()).await
 }
 
 /// `run`, downloading into `cache`.
@@ -675,7 +688,7 @@ async fn run_with_cache(
     pen: &Pen,
     api: &Client,
     jobs: Vec<Job>,
-    parallel: usize,
+    sem: Arc<tokio::sync::Semaphore>,
     keep_cache: bool,
     sink: Arc<dyn ProgressSink>,
     cache: PathBuf,
@@ -700,7 +713,6 @@ async fn run_with_cache(
         }
     }
     std::fs::create_dir_all(pen.book_dir())?;
-    let sem = Arc::new(tokio::sync::Semaphore::new(parallel.max(1)));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Job, Vec<(PathBuf, PathBuf)>)>();
 
     let mut handles = vec![];
@@ -729,7 +741,8 @@ async fn run_with_cache(
                 };
                 let id = sink.start(label, 0, Phase::Connecting, url_host(&f.url));
                 let local = cache.join(&f.cache_name);
-                match api
+                let open = crate::progress::Unfinished::new(&sink, id);
+                let got = api
                     .download(
                         &f.url,
                         &local,
@@ -738,8 +751,9 @@ async fn run_with_cache(
                         f.expected_md5.as_deref(),
                         sink.as_ref(),
                     )
-                    .await
-                {
+                    .await;
+                open.done();
+                match got {
                     Ok(_) => {
                         sink.finish(id, true, "downloaded");
                         done.push((local, f.dest.clone()));
@@ -772,8 +786,10 @@ async fn run_with_cache(
         let sink_writer = sink.clone();
         let res = tokio::task::spawn_blocking({
             let job = job.clone();
+            let pen_for_tbd = Pen { root: pen_root.clone() };
             let config = Pen { root: pen_root }.config_dir();
             move || {
+                let _lock = crate::pen::write_lock(&pen_for_tbd.root);
                 let mid = job.tbd_mid.as_deref();
                 if let Some(ext) = &job.delete_ext {
                     for e in std::fs::read_dir(&config)?.flatten() {
@@ -786,15 +802,24 @@ async fn run_with_cache(
                         }
                     }
                 }
-                if let Some(old) = &job.replaces {
-                    let free = old
-                        .parent()
-                        .and_then(crate::pen::fs_space)
-                        .map(|(_, avail)| avail)
-                        .unwrap_or(u64::MAX);
-                    if free < job.size + (8 << 20) && old.exists() {
-                        std::fs::remove_file(old)?;
-                    }
+                // Checked here, under the lock: other transfers may have filled the pen since the
+                // plan. The old book only goes if the new one then surely fits.
+                let free = crate::pen::fs_space(&pen_for_tbd.root).map(|(_, avail)| avail).unwrap_or(u64::MAX);
+                let need = job.size + (8 << 20);
+                let old_len = job.replaces.as_ref().and_then(|o| o.metadata().ok()).map(|m| m.len()).unwrap_or(0);
+                if free.saturating_add(old_len) < need {
+                    bail!(
+                        "not enough space on the pen for {}: need {}, free {}",
+                        job.title(),
+                        human(need),
+                        human(free)
+                    );
+                }
+                if let Some(old) = &job.replaces
+                    && free < need
+                    && old.exists()
+                {
+                    std::fs::remove_file(old)?;
                 }
                 for (src, dest) in &files {
                     if sink_writer.is_job_cancelled(mid) {
@@ -833,15 +858,14 @@ async fn run_with_cache(
                         let _ = std::fs::remove_file(crate::checksum::sidecar_path(src));
                     }
                 }
-                Ok(())
+                // Still under the lock: TBD.TXT is a pen file too.
+                Ok(job.tbd_mid.as_ref().and_then(|m| pen_for_tbd.remove_from_tbd(m).err().map(|e| (m.clone(), e))))
             }
         })
         .await;
         match res {
-            Ok(Ok(())) => {
-                if let Some(m) = &job.tbd_mid
-                    && let Err(e) = pen.remove_from_tbd(m)
-                {
+            Ok(Ok(tbd_err)) => {
+                if let Some((m, e)) = tbd_err {
                     sink.warn(format!("Could not update TBD.TXT for {m}: {e:#}"));
                 }
                 sink.log(format!("Done: {} ({})", job.label, job.reason));
@@ -870,33 +894,65 @@ async fn run_with_cache(
     Ok(ok)
 }
 
+/// Kondoo books as a pipeline: up to `parallel` download and unpack at once while one writer
+/// puts the finished ones on the pen (alongside a Tessloff run, through the same pen lock).
 pub async fn run_kondoo(
     pen: &Pen,
     api: &Client,
     items: Vec<(kondoo::Item, String)>,
+    parallel: usize,
     keep_cache: bool,
     sink: Arc<dyn ProgressSink>,
 ) -> usize {
-    let mut ok = 0;
-    for (it, why) in items {
-        if sink.is_job_cancelled(Some(&it.mid)) {
-            continue;
-        }
-        match kondoo::install(pen, api, &it, keep_cache, sink.clone()).await {
-            Ok(()) => {
-                sink.log(format!("Done: {} {} ({why})", it.mid, it.title));
-                ok += 1;
-            }
-            Err(e) => {
+    let slots = Arc::new(tokio::sync::Semaphore::new(parallel.max(1)));
+    run_kondoo_with_slots(pen, api, items, slots, keep_cache, sink).await
+}
+
+/// Same as `run_kondoo`, sharing a download semaphore across multiple active runs.
+pub async fn run_kondoo_with_slots(
+    pen: &Pen,
+    api: &Client,
+    items: Vec<(kondoo::Item, String)>,
+    slots: Arc<tokio::sync::Semaphore>,
+    keep_cache: bool,
+    sink: Arc<dyn ProgressSink>,
+) -> usize {
+    let cache = cache_dir();
+    let fetch = {
+        let (api, sink) = (api.clone(), sink.clone());
+        move |(it, why): (kondoo::Item, String)| {
+            let (api, sink, cache) = (api.clone(), sink.clone(), cache.clone());
+            async move {
                 if sink.is_job_cancelled(Some(&it.mid)) {
-                    sink.warn(format!("Cancelled {} {}", it.mid, it.title));
-                } else {
-                    sink.error(format!("Failed {} {}: {e:#}", it.mid, it.title));
+                    bail!("cancelled");
                 }
+                Ok((kondoo::prepare(&api, &it, sink, &cache).await?, it, why))
             }
+        }
+    };
+    let write = {
+        let (pen, sink) = (pen.clone(), sink.clone());
+        move |(ready, it, why): (kondoo::Prepared, kondoo::Item, String)| {
+            if sink.is_job_cancelled(Some(&it.mid)) {
+                bail!("cancelled");
+            }
+            kondoo::write_prepared(&pen, ready, keep_cache, sink.as_ref())?;
+            sink.log(format!("Done: {} {} ({why})", it.mid, it.title));
+            Ok(())
+        }
+    };
+    let titles: BTreeMap<String, String> = items.iter().map(|(it, _)| (it.mid.clone(), it.title.clone())).collect();
+    let s = sink.clone();
+    let out = crate::pipeline::run_with_slots(items, None, slots, |(it, _)| it.mid.clone(), move || s.is_cancelled(), fetch, write).await;
+    for (mid, e) in &out.failed {
+        let title = titles.get(mid).map(String::as_str).unwrap_or("");
+        if sink.is_job_cancelled(Some(mid)) {
+            sink.warn(format!("Cancelled {mid} {title}"));
+        } else {
+            sink.error(format!("Failed {mid} {title}: {e}"));
         }
     }
-    ok
+    out.done.len()
 }
 
 pub fn print_plan(p: &Plan) {
@@ -1010,7 +1066,8 @@ mod tests {
     }
 
     async fn run_jobs(pen: &Pen, jobs: Vec<Job>, sink: Arc<dyn ProgressSink>, cache: &Path) -> usize {
-        run_with_cache(pen, &client(), jobs, 2, false, sink, cache.to_path_buf())
+        let sem = Arc::new(tokio::sync::Semaphore::new(2));
+        run_with_cache(pen, &client(), jobs, sem, false, sink, cache.to_path_buf())
             .await
             .unwrap()
     }

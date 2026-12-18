@@ -6,6 +6,7 @@ mod worker;
 mod tests;
 
 use crate::lang::{t, tf};
+use crate::mid5;
 use crate::index;
 use crate::pen::{Book, human};
 use crate::progress::{LogLevel, Phase, ProgressEvent, TaskId};
@@ -367,7 +368,12 @@ struct OtterApp {
     plan_loading: bool,
     plan_error: Option<String>,
     pending_auto_sync: bool,
-    transfer_in_flight: bool,
+    transfers_in_flight: usize,
+    pen_jobs_in_flight: usize,
+    /// Normalized 5-digit MIDs requested and not finished yet (keeps their buttons disabled).
+    pending_mids: HashSet<String>,
+    /// Pen actions waiting behind a running job.
+    queued_cmds: VecDeque<(String, Command)>,
 
     tasks: BTreeMap<TaskId, TaskState>,
     logs: VecDeque<LogLine>,
@@ -414,7 +420,7 @@ impl OtterApp {
         } else {
             cfg.tiptoi_pen.clone()
         };
-        let mut tip = tiptoi::TiptoiUi::new(tip_wake, tip_selected, cfg.tiptoi_backup_dir.clone());
+        let mut tip = tiptoi::TiptoiUi::new(tip_wake, tip_selected, cfg.tiptoi_backup_dir.clone(), cfg.parallel);
         if initial_is_tiptoi && let Some(root) = initial_pen.clone() {
             tip.pin(root);
         }
@@ -480,7 +486,10 @@ impl OtterApp {
             plan_loading: false,
             plan_error: None,
             pending_auto_sync: false,
-            transfer_in_flight: false,
+            transfers_in_flight: 0,
+            pen_jobs_in_flight: 0,
+            pending_mids: HashSet::new(),
+            queued_cmds: VecDeque::new(),
             tasks: BTreeMap::new(),
             logs: VecDeque::new(),
             report: ReportUi::default(),
@@ -572,7 +581,51 @@ impl OtterApp {
     }
 
     fn has_active_tasks(&self) -> bool {
-        self.transfer_in_flight || self.tasks.values().any(|t| t.finished.is_none())
+        self.transfers_in_flight > 0
+            || self.pen_jobs_in_flight > 0
+            || self.tasks.values().any(|t| t.finished.is_none())
+    }
+
+    fn dispatch_pen_job(&mut self, label: String, cmd: Command) {
+        if self.transfers_in_flight > 0 || self.pen_jobs_in_flight > 0 {
+            self.queued_cmds.push_back((label, cmd));
+            return;
+        }
+        self.start_command(cmd);
+    }
+
+    fn start_command(&mut self, cmd: Command) {
+        match &cmd {
+            Command::RunSync { .. } | Command::InstallFromCatalog { .. } => {
+                self.transfers_in_flight += 1;
+            }
+            Command::CleanJunk { .. }
+            | Command::AddMusic { .. }
+            | Command::ImportLocalBooks { .. }
+            | Command::ImportDropped { .. } => {
+                self.pen_jobs_in_flight += 1;
+            }
+            _ => {}
+        }
+        let _ = self.worker.cmd_tx.send(cmd);
+    }
+
+    fn start_next_queued(&mut self) {
+        if self.transfers_in_flight > 0 || self.pen_jobs_in_flight > 0 {
+            return;
+        }
+        let Some((_, cmd)) = self.queued_cmds.pop_front() else {
+            return;
+        };
+        let is_install = matches!(cmd, Command::InstallFromCatalog { .. });
+        self.start_command(cmd);
+        if is_install {
+            // Multiple catalog installs can overlap while another kind waits its turn.
+            while matches!(self.queued_cmds.front(), Some((_, Command::InstallFromCatalog { .. }))) {
+                let (_, next) = self.queued_cmds.pop_front().unwrap();
+                self.start_command(next);
+            }
+        }
     }
 
     fn trigger_check_updates(&mut self, auto_run: bool) {
@@ -588,9 +641,6 @@ impl OtterApp {
     }
 
     fn trigger_run_plan(&mut self) {
-        if self.transfer_in_flight {
-            return;
-        }
         let (Some(pen), Some(plan)) = (&self.pen, self.plan.clone()) else {
             return;
         };
@@ -602,14 +652,24 @@ impl OtterApp {
             ));
             return;
         }
-        self.transfer_in_flight = true;
+        for j in &plan.tess.jobs {
+            if let Some(m) = &j.tbd_mid {
+                self.pending_mids.insert(mid5(m));
+            }
+        }
+        for (it, _) in &plan.kondoo {
+            self.pending_mids.insert(mid5(&it.mid));
+        }
         self.tab = Tab::Transfers;
-        let _ = self.worker.cmd_tx.send(Command::RunSync {
-            pen: pen.root.clone(),
-            plan,
-            parallel: self.cfg.parallel,
-            keep_cache: self.cfg.keep_cache,
-        });
+        self.dispatch_pen_job(
+            tf!("Pen sync ({})", "Stift-Sync ({})", plan.total_jobs()),
+            Command::RunSync {
+                pen: pen.root.clone(),
+                plan,
+                parallel: self.cfg.parallel,
+                keep_cache: self.cfg.keep_cache,
+            },
+        );
     }
 
     fn dispatch_catalog_install(
@@ -617,28 +677,94 @@ impl OtterApp {
         pen_root: PathBuf,
         entries: Vec<index::Entry>,
         prefer_kondoo: Option<bool>,
+        switch_tab: bool,
     ) {
-        if self.transfer_in_flight {
+        let entries: Vec<index::Entry> = entries
+            .into_iter()
+            .filter(|e| !self.pending_mids.contains(&mid5(&e.mid)))
+            .collect();
+        if entries.is_empty() {
             return;
         }
-        self.transfer_in_flight = true;
-        self.tab = Tab::Transfers;
-        let _ = self.worker.cmd_tx.send(Command::InstallFromCatalog {
+        let label = if entries.len() == 1 {
+            tf!("Install {}", "Installiere {}", entries[0].title)
+        } else {
+            tf!("Install {} books", "{} Bücher installieren", entries.len())
+        };
+        for e in &entries {
+            self.pending_mids.insert(mid5(&e.mid));
+        }
+        if switch_tab {
+            self.tab = Tab::Transfers;
+        }
+        let cmd = Command::InstallFromCatalog {
             pen: pen_root,
             entries,
             prefer_kondoo,
             parallel: self.cfg.parallel,
             keep_cache: self.cfg.keep_cache,
-        });
+        };
+        if self.pen_jobs_in_flight > 0 {
+            self.queued_cmds.push_back((label, cmd));
+        } else {
+            self.start_command(cmd);
+        }
     }
 
     /// Immediately cancels any active download/copy for `book.mid`, removes it optimistically from UI, and deletes files.
+    /// MIDs in commands that wait in the queue (not started, so nothing to wind down).
+    fn queued_mids(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for (_, cmd) in &self.queued_cmds {
+            match cmd {
+                Command::InstallFromCatalog { entries, .. } => out.extend(entries.iter().map(|e| mid5(&e.mid))),
+                Command::RunSync { plan, .. } => {
+                    out.extend(plan.tess.jobs.iter().filter_map(|j| j.tbd_mid.as_deref().map(mid5)));
+                    out.extend(plan.kondoo.iter().map(|(it, _)| mid5(&it.mid)));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Cancels what runs and drops what waits. Running books stay "in progress" until their
+    /// transfer has wound down (TransferDone), so a new click cannot revive the cancelled job.
+    fn cancel_transfers(&mut self) {
+        self.worker.cancel_active();
+        for m in self.queued_mids() {
+            self.pending_mids.remove(&m);
+        }
+        self.queued_cmds.clear();
+    }
+
     fn execute_delete_book(&mut self, pen_root: PathBuf, book: Book) {
+        let m5 = mid5(&book.mid);
         self.worker
             .cancelled_mids
             .lock()
             .unwrap()
             .insert(book.mid.clone());
+        // A book that only waited in the queue is free again; one in flight stays "in progress"
+        // until its transfer has stopped (TransferDone).
+        if self.queued_mids().contains(&m5) {
+            self.pending_mids.remove(&m5);
+        }
+        self.queued_cmds.retain_mut(|(_, cmd)| match cmd {
+            Command::InstallFromCatalog { entries, .. } => {
+                entries.retain(|e| mid5(&e.mid) != m5);
+                !entries.is_empty()
+            }
+            Command::RunSync { plan, .. } => {
+                plan.tess.jobs.retain(|j| {
+                    j.tbd_mid.as_deref().map(mid5).as_deref() != Some(m5.as_str())
+                        && !j.label.starts_with(&format!("{} ", book.mid))
+                });
+                plan.kondoo.retain(|(it, _)| mid5(&it.mid) != m5);
+                plan.total_jobs() > 0
+            }
+            _ => true,
+        });
         if let Some(p) = &mut self.pen {
             p.books.retain(|b| b.mid != book.mid);
             p.tbd.retain(|m| m != &book.mid);
@@ -770,23 +896,34 @@ impl OtterApp {
                         }
                     }
                 }
+                WorkerMsg::TransferDone(mids) => {
+                    for m in mids {
+                        self.pending_mids.remove(&m);
+                    }
+                }
                 WorkerMsg::ActionFinished {
                     title,
                     ok,
                     detail,
                     rescan_pen,
                 } => {
-                    if matches!(
+                    if matches!(title.as_str(), "Pen sync" | "Install") {
+                        self.transfers_in_flight = self.transfers_in_flight.saturating_sub(1);
+                        if self.transfers_in_flight == 0 && self.queued_cmds.is_empty() {
+                            self.pending_mids.clear();
+                        }
+                    } else if matches!(
                         title.as_str(),
-                        "Pen sync" | "Install" | "Add music" | "Import book" | "Import files"
+                        "Add music" | "Import book" | "Import files" | "Clean junk"
                     ) {
-                        self.transfer_in_flight = false;
+                        self.pen_jobs_in_flight = self.pen_jobs_in_flight.saturating_sub(1);
                     }
                     self.push_log(
                         if ok { LogLevel::Info } else { LogLevel::Error },
                         format!("{title}: {detail}"),
                     );
                     self.banner = Some((ok, format!("{}: {detail}", task_title(&title)), Instant::now()));
+                    self.start_next_queued();
                     if rescan_pen {
                         let _ = self.worker.cmd_tx.send(Command::ScanPen(self.rescan_root()));
                         // Only installs change what the servers have to offer for this pen.
@@ -1068,28 +1205,34 @@ impl OtterApp {
             ));
             return;
         }
-        if self.has_active_tasks() {
-            return;
-        }
         if !music.is_empty() && !books.is_empty() {
-            self.transfer_in_flight = true;
-            let _ = self.worker.cmd_tx.send(Command::ImportDropped {
-                pen: pen.root.clone(),
-                music,
-                books,
-            });
+            let n = music.len() + books.len();
+            self.dispatch_pen_job(
+                tf!("Import {n} dropped file(s)", "{n} abgelegte Datei(en) importieren"),
+                Command::ImportDropped {
+                    pen: pen.root.clone(),
+                    music,
+                    books,
+                },
+            );
         } else if !music.is_empty() {
-            self.transfer_in_flight = true;
-            let _ = self.worker.cmd_tx.send(Command::AddMusic {
-                pen: pen.root.clone(),
-                files: music,
-            });
+            let n = music.len();
+            self.dispatch_pen_job(
+                tf!("Add {n} track(s)", "{n} Musiktitel hinzufügen"),
+                Command::AddMusic {
+                    pen: pen.root.clone(),
+                    files: music,
+                },
+            );
         } else if !books.is_empty() {
-            self.transfer_in_flight = true;
-            let _ = self.worker.cmd_tx.send(Command::ImportLocalBooks {
-                pen: pen.root.clone(),
-                files: books,
-            });
+            let n = books.len();
+            self.dispatch_pen_job(
+                tf!("Import {n} book file(s)", "{n} Buchdatei(en) importieren"),
+                Command::ImportLocalBooks {
+                    pen: pen.root.clone(),
+                    files: books,
+                },
+            );
         }
     }
 }
@@ -2398,7 +2541,8 @@ impl OtterApp {
                     .button(egui::RichText::new(t("Cancel All", "Alle abbrechen")).color(p.danger))
                     .clicked()
                 {
-                    self.worker.cancel_active();
+                    self.cancel_transfers();
+                    self.tip.cancel_active();
                 }
                 if ui.button("Details").clicked() {
                     self.tab = Tab::Transfers;
@@ -2482,35 +2626,35 @@ impl OtterApp {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add_enabled(
-                        !self.has_active_tasks(),
-                        egui::Button::new(t("Import .kii / .zip...", ".kii / .zip importieren…")),
-                    )
+                    .button(t("Import .kii / .zip...", ".kii / .zip importieren…"))
                     .clicked()
                     && let Some(files) = rfd::FileDialog::new()
                         .add_filter("Pen book files", &["kii", "zip", "png", "txt"])
                         .pick_files()
                 {
-                    self.transfer_in_flight = true;
-                    let _ = self.worker.cmd_tx.send(Command::ImportLocalBooks {
-                        pen: pen.root.clone(),
-                        files,
-                    });
+                    let n = files.len();
+                    self.dispatch_pen_job(
+                        tf!("Import {n} book file(s)", "{n} Buchdatei(en) importieren"),
+                        Command::ImportLocalBooks {
+                            pen: pen.root.clone(),
+                            files,
+                        },
+                    );
                 }
                 if !pen.junk.is_empty()
                     && ui
-                        .add_enabled(
-                            !self.has_active_tasks(),
-                            egui::Button::new(
-                                egui::RichText::new(tf!("Clean {} junk", "{} Reste entfernen", pen.junk.len()))
-                                    .color(p.warn),
-                            ),
+                        .button(
+                            egui::RichText::new(tf!("Clean {} junk", "{} Reste entfernen", pen.junk.len()))
+                                .color(p.warn),
                         )
                         .clicked()
                 {
-                    let _ = self.worker.cmd_tx.send(Command::CleanJunk {
-                        pen: pen.root.clone(),
-                    });
+                    self.dispatch_pen_job(
+                        t("Clean junk", "Reste entfernen").into(),
+                        Command::CleanJunk {
+                            pen: pen.root.clone(),
+                        },
+                    );
                 }
                 if ui
                     .button(if self.grid_view { t("List", "Liste") } else { t("Grid", "Kacheln") })
@@ -2581,11 +2725,11 @@ impl OtterApp {
                                     {
                                         dismiss_mid = Some(mid.clone());
                                     }
-                                    if ui
-                                        .add_enabled(
-                                            !self.has_active_tasks(),
-                                            egui::Button::new(t("Download", "Laden")).small(),
-                                        )
+                                    let is_pending = self.pending_mids.contains(&mid5(mid));
+                                    if is_pending {
+                                        pill(ui, t("In progress", "In Arbeit"), p.accent, p.accent_soft);
+                                    } else if ui
+                                        .small_button(t("Download", "Laden"))
                                         .clicked()
                                     {
                                         download_mid = Some(mid.clone());
@@ -2616,15 +2760,7 @@ impl OtterApp {
                     }
                     if let Some(mid) = download_mid {
                         if let Some(entry) = self.catalog.iter().find(|e| e.mid == mid).cloned() {
-                            self.transfer_in_flight = true;
-                            self.tab = Tab::Transfers;
-                            let _ = self.worker.cmd_tx.send(Command::InstallFromCatalog {
-                                pen: pen.root.clone(),
-                                entries: vec![entry],
-                                prefer_kondoo: None,
-                                parallel: self.cfg.parallel,
-                                keep_cache: self.cfg.keep_cache,
-                            });
+                            self.dispatch_catalog_install(pen.root.clone(), vec![entry], None, true);
                         } else {
                             self.trigger_check_updates(true);
                         }
@@ -2798,7 +2934,11 @@ impl OtterApp {
                         with_kondoo: self.cfg.include_kondoo,
                     });
                 }
-                let can_install = self.pen.is_some() && !self.has_active_tasks();
+                let can_install = self.pen.is_some()
+                    && self
+                        .catalog
+                        .iter()
+                        .any(|e| e.kondoo.is_some() && !self.pending_mids.contains(&mid5(&e.mid)));
                 if ui
                     .add_enabled(can_install, primary_button(p, t("Install All Kondoo", "Alle Kondoo installieren")))
                     .clicked()
@@ -2810,15 +2950,8 @@ impl OtterApp {
                         .filter(|e| e.kondoo.is_some())
                         .cloned()
                         .collect();
-                    self.transfer_in_flight = true;
-                    self.tab = Tab::Transfers;
-                    let _ = self.worker.cmd_tx.send(Command::InstallFromCatalog {
-                        pen: pen.root.clone(),
-                        entries,
-                        prefer_kondoo: Some(true),
-                        parallel: self.cfg.parallel,
-                        keep_cache: self.cfg.keep_cache,
-                    });
+                    let root = pen.root.clone();
+                    self.dispatch_catalog_install(root, entries, Some(true), true);
                 }
             });
         });
@@ -2957,7 +3090,7 @@ impl OtterApp {
         ui.add_space(4.0);
 
         let pen_root = self.pen.as_ref().map(|s| s.root.clone());
-        let busy = self.has_active_tasks();
+        let pending_mids = &self.pending_mids;
         let prefer_kondoo_default = self.cat_show_kondoo && !self.cat_show_tessloff;
 
         let mut install: Option<(PathBuf, index::Entry, Option<bool>)> = None;
@@ -2967,6 +3100,7 @@ impl OtterApp {
             let url = e.tessloff.as_ref().map(|(m, _)| m.png_url());
             covers_store.request(&e.mid, None, url);
             let installed = on_pen.contains(&e.mid);
+            let in_progress = pending_mids.contains(&mid5(&e.mid));
             let pills = |ui: &mut egui::Ui| {
                 if installed {
                     pill(ui, t("On Pen", "Auf dem Stift"), p.success, p.success_soft);
@@ -2983,14 +3117,18 @@ impl OtterApp {
                     ui.label(egui::RichText::new(t("Connect pen", "Stift anschließen")).size(11.0).color(p.muted));
                     return;
                 };
+                if in_progress {
+                    pill(ui, t("In progress", "In Arbeit"), p.accent, p.accent_soft);
+                    return;
+                }
                 let label = if installed { "Reinstall" } else { "Install" };
-                if ui.add_enabled(!busy, primary_button(p, label)).clicked() {
+                if ui.add(primary_button(p, label)).clicked() {
                     install = Some((root.clone(), e.clone(), prefer_kondoo_default.then_some(true)));
                 }
                 if e.tessloff.is_some()
                     && e.kondoo.is_some()
                     && !prefer_kondoo_default
-                    && ui.add_enabled(!busy, egui::Button::new(t("via Kondoo", "über Kondoo"))).clicked()
+                    && ui.button(t("via Kondoo", "über Kondoo")).clicked()
                 {
                     install = Some((root.clone(), e.clone(), Some(true)));
                 }
@@ -3025,7 +3163,7 @@ impl OtterApp {
             covers::list(ui, &filtered, |ui, e| entry_ui(ui, e, None));
         }
         if let Some((root, e, prefer)) = install {
-            self.dispatch_catalog_install(root, vec![e], prefer);
+            self.dispatch_catalog_install(root, vec![e], prefer, false);
         }
     }
 
@@ -3037,12 +3175,12 @@ impl OtterApp {
                     .strong(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.has_active_tasks()
+                if (self.has_active_tasks() || !self.queued_cmds.is_empty())
                     && ui
                         .button(egui::RichText::new(t("Cancel Active", "Laufende abbrechen")).color(p.danger))
                         .clicked()
                 {
-                    self.worker.cancel_active();
+                    self.cancel_transfers();
                 }
                 if ui
                     .add_enabled(
@@ -3055,6 +3193,15 @@ impl OtterApp {
                 }
             });
         });
+
+        if !self.queued_cmds.is_empty() {
+            let names: Vec<&str> = self.queued_cmds.iter().map(|(l, _)| l.as_str()).collect();
+            ui.label(
+                egui::RichText::new(tf!("Next: {}", "Danach: {}", names.join(", ")))
+                    .size(11.5)
+                    .color(p.muted),
+            );
+        }
 
         ui.add_space(10.0);
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -3363,20 +3510,20 @@ impl OtterApp {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .add_enabled(
-                        !self.has_active_tasks(),
-                        primary_button(p, t("Add MP3 / WAV...", "MP3 / WAV hinzufügen…")),
-                    )
+                    .add(primary_button(p, t("Add MP3 / WAV...", "MP3 / WAV hinzufügen…")))
                     .clicked()
                     && let Some(files) = rfd::FileDialog::new()
                         .add_filter("Audio", &["mp3", "wav"])
                         .pick_files()
                 {
-                    self.transfer_in_flight = true;
-                    let _ = self.worker.cmd_tx.send(Command::AddMusic {
-                        pen: pen.root.clone(),
-                        files,
-                    });
+                    let n = files.len();
+                    self.dispatch_pen_job(
+                        tf!("Add {n} track(s)", "{n} Musiktitel hinzufügen"),
+                        Command::AddMusic {
+                            pen: pen.root.clone(),
+                            files,
+                        },
+                    );
                 }
             });
         });
@@ -3944,7 +4091,7 @@ impl OtterApp {
                         .clicked()
                     {
                         if self.has_active_tasks() {
-                            self.worker.cancel_active();
+                            self.cancel_transfers();
                         }
                         self.tip.cancel_active();
                         self.app_update_pending = Some(info);

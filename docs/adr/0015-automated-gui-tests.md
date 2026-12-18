@@ -44,6 +44,6 @@ Observations:
 - The main path (start, see pens, update a title, search, switch store, change language) is
   checked on every push for Linux and the Windows build, without a Windows or macOS machine.
 - OCR is slower and less exact than the accessibility tree; Windows checks stick to text it
-  reads reliably. Until the Wine GUI step has run green on GitHub's runners it reports without
-  failing the run.
+  reads reliably. The Wine GUI step still carries `continue-on-error: true` in `ci.yml` until
+  promoted to a required check.
 - A real pen, real servers and real Windows are still not covered: release testing by hand stays.

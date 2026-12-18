@@ -148,6 +148,8 @@ pub enum WorkerMsg {
         detail: String,
         rescan_pen: bool,
     },
+    /// Releases pending MID markers for a finished transfer batch.
+    TransferDone(Vec<String>),
     VerifyResults(Vec<(String, String, String)>),
     CoverReady {
         key: String,
@@ -201,6 +203,15 @@ impl Worker {
             rt.block_on(async move {
                 let mut api = Client::new(initial_conns).expect("http client");
                 let cover_slots = Arc::new(tokio::sync::Semaphore::new(2));
+                let mut dl_slots: (usize, Arc<tokio::sync::Semaphore>) =
+                    (0, Arc::new(tokio::sync::Semaphore::new(1)));
+                let mut get_dl_slots = |parallel: usize| {
+                    let n = parallel.max(1);
+                    if dl_slots.0 != n {
+                        dl_slots = (n, Arc::new(tokio::sync::Semaphore::new(n)));
+                    }
+                    dl_slots.1.clone()
+                };
                 #[cfg(feature = "ble")]
                 let mut ble_cancel: Option<Arc<AtomicBool>> = None;
 
@@ -401,17 +412,20 @@ impl Worker {
                             keep_cache,
                         } => {
                             let c_flag = new_job_cancel();
+                            let batch_mids: Vec<String> = plan
+                                .tess
+                                .jobs
+                                .iter()
+                                .filter_map(|j| j.tbd_mid.as_deref().map(mid5))
+                                .chain(plan.kondoo.iter().map(|(it, _)| mid5(&it.mid)))
+                                .collect();
                             {
                                 let mut cm = mids_bg.lock().unwrap();
-                                for j in &plan.tess.jobs {
-                                    if let Some(m) = &j.tbd_mid {
-                                        cm.remove(m);
-                                    }
-                                }
-                                for (it, _) in &plan.kondoo {
-                                    cm.remove(&it.mid);
+                                for m in &batch_mids {
+                                    cm.remove(m);
                                 }
                             }
+                            let slots = get_dl_slots(parallel);
                             let api_c = api.clone();
                             let tx = msg_tx.clone();
                             let w = wake.clone();
@@ -425,27 +439,15 @@ impl Worker {
                                 let total = plan.total_jobs();
                                 let res: Result<usize, String> = async {
                                     let p = Pen::open(pen).map_err(|e| format!("{e:#}"))?;
-                                    let ok_t = sync::run(
-                                        &p,
-                                        &api_c,
-                                        plan.tess.jobs,
-                                        parallel,
-                                        keep_cache,
-                                        sink.clone(),
-                                    )
-                                    .await
-                                    .map_err(|e| format!("{e:#}"))?;
-                                    let ok_k = sync::run_kondoo(
-                                        &p,
-                                        &api_c,
-                                        plan.kondoo,
-                                        keep_cache,
-                                        sink.clone(),
-                                    )
-                                    .await;
-                                    Ok(ok_t + ok_k)
+                                    // Tessloff and Kondoo side by side; the pen lock keeps writes one at a time.
+                                    let (ok_t, ok_k) = tokio::join!(
+                                        sync::run_with_slots(&p, &api_c, plan.tess.jobs, slots.clone(), keep_cache, sink.clone()),
+                                        sync::run_kondoo_with_slots(&p, &api_c, plan.kondoo, slots, keep_cache, sink.clone()),
+                                    );
+                                    Ok(ok_t.map_err(|e| format!("{e:#}"))? + ok_k)
                                 }
                                 .await;
+                                let _ = tx.send(WorkerMsg::TransferDone(batch_mids));
                                 match res {
                                     Ok(ok) => {
                                         let was_cancelled = c_flag.load(Ordering::Relaxed);
@@ -480,12 +482,14 @@ impl Worker {
                             keep_cache,
                         } => {
                             let c_flag = new_job_cancel();
+                            let batch_mids: Vec<String> = entries.iter().map(|e| mid5(&e.mid)).collect();
                             {
                                 let mut cm = mids_bg.lock().unwrap();
-                                for e in &entries {
-                                    cm.remove(&e.mid);
+                                for m in &batch_mids {
+                                    cm.remove(m);
                                 }
                             }
+                            let slots = get_dl_slots(parallel);
                             let api_c = api.clone();
                             let tx = msg_tx.clone();
                             let w = wake.clone();
@@ -548,27 +552,15 @@ impl Worker {
                                         }
                                     };
                                     let total = plan.jobs.len() + kon.len();
-                                    let ok = sync::run(
-                                        &p,
-                                        &api_c,
-                                        plan.jobs,
-                                        parallel,
-                                        keep_cache,
-                                        sink.clone(),
-                                    )
-                                    .await
-                                    .map_err(|e| format!("{e:#}"))?
-                                        + sync::run_kondoo(
-                                            &p,
-                                            &api_c,
-                                            kon,
-                                            keep_cache,
-                                            sink.clone(),
-                                        )
-                                        .await;
+                                    let (ok_t, ok_k) = tokio::join!(
+                                        sync::run_with_slots(&p, &api_c, plan.jobs, slots.clone(), keep_cache, sink.clone()),
+                                        sync::run_kondoo_with_slots(&p, &api_c, kon, slots, keep_cache, sink.clone()),
+                                    );
+                                    let ok = ok_t.map_err(|e| format!("{e:#}"))? + ok_k;
                                     Ok((ok, total))
                                 }
                                 .await;
+                                let _ = tx.send(WorkerMsg::TransferDone(batch_mids));
                                 match res {
                                     Ok((ok, total)) => {
                                         let was_cancelled = c_flag.load(Ordering::Relaxed);
@@ -642,7 +634,10 @@ impl Worker {
                             let w = wake.clone();
                             tokio::task::spawn_blocking(move || {
                                 let _w = write_guard(&pen);
-                                let res = Pen::open(pen).and_then(|p| p.remove_from_tbd(&mid));
+                                let res = Pen::open(pen).and_then(|p| {
+                                    let _lock = crate::pen::write_lock(&p.root);
+                                    p.remove_from_tbd(&mid)
+                                });
                                 let _ = tx.send(WorkerMsg::ActionFinished {
                                     title: "Dismiss requested book".into(),
                                     ok: res.is_ok(),
@@ -660,6 +655,7 @@ impl Worker {
                             let w = wake.clone();
                             tokio::task::spawn_blocking(move || {
                                 let _w = write_guard(&pen);
+                                let _lock = crate::pen::write_lock(&pen);
                                 let res = Pen::open(pen).and_then(|p| {
                                     let junk = p.junk_files();
                                     let n = junk.len();
@@ -746,6 +742,7 @@ impl Worker {
                             );
                             tokio::task::spawn_blocking(move || {
                                 let _w = write_guard(&pen);
+                                let _lock = crate::pen::write_lock(&pen);
                                 let id = sink.start(
                                     tf!("Copying {} audio file(s) to pen", "Kopiere {} Audiodatei(en) auf den Stift", files.len()),
                                     files.len() as u64,
@@ -789,6 +786,7 @@ impl Worker {
                             let w = wake.clone();
                             tokio::task::spawn_blocking(move || {
                                 let _w = write_guard(&pen);
+                                let _lock = crate::pen::write_lock(&pen);
                                 let res = Pen::open(pen).and_then(|p| p.delete_music(&path));
                                 let _ = tx.send(WorkerMsg::ActionFinished {
                                     title: "Delete audio".into(),
@@ -816,6 +814,7 @@ impl Worker {
                             );
                             tokio::task::spawn_blocking(move || {
                                 let _w = write_guard(&pen);
+                                let _lock = crate::pen::write_lock(&pen);
                                 let id = sink.start(
                                     tf!("Importing {} local file(s) to pen", "Importiere {} Datei(en) auf den Stift", files.len()),
                                     files.len() as u64,
@@ -864,6 +863,7 @@ impl Worker {
                             );
                             tokio::task::spawn_blocking(move || {
                                 let _w = write_guard(&pen);
+                                let _lock = crate::pen::write_lock(&pen);
                                 let total_items = (music.len() + books.len()) as u64;
                                 let id = sink.start(
                                     tf!("Importing {total_items} dropped file(s) to pen", "Importiere {total_items} abgelegte Datei(en) auf den Stift"),

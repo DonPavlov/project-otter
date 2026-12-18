@@ -450,7 +450,10 @@ impl Library {
                 continue;
             }
             let id = sink.start(format!("Restore {}", e.rel), e.size, Phase::WritingToPen, None);
-            match crate::sync::copy_to_pen(&src, &dest, id, None, sink) {
+            let lock = crate::pen::write_lock(&pen.root);
+            let copied = crate::sync::copy_to_pen(&src, &dest, id, None, sink);
+            drop(lock);
+            match copied {
                 Ok(()) => {
                     set_mtime(&dest, e.mtime);
                     sink.finish(id, true, "restored to pen".to_string());

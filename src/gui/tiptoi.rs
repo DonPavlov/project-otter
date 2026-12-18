@@ -5,13 +5,13 @@ use crate::lang::{t, tf};
 use super::covers::{self, Covers};
 use super::theme::{Palette, card_frame, pill, primary_button};
 use crate::pen::human;
-use crate::progress::{ChannelSink, Phase, ProgressEvent, ProgressSink};
+use crate::progress::{ChannelSink, Phase, ProgressEvent, ProgressSink, TaskId};
 use crate::tiptoi::{
     self, BackupSummary, Catalog, FirmwareStatus, Installed, KnownPen, PenKind,
     Product, TiptoiPen,
 };
 use eframe::egui;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -62,12 +62,46 @@ enum Msg {
 struct ActiveJob {
     label: String,
     phase: Phase,
+    /// Sums over every step of the job (downloads and pen writes run side by side).
     pos: u64,
     total: u64,
     host: Option<String>,
     started: Instant,
     samples: VecDeque<(Instant, u64)>,
     cancel: Arc<AtomicBool>,
+    steps: BTreeMap<TaskId, Step>,
+}
+
+struct Step {
+    label: String,
+    phase: Phase,
+    pos: u64,
+    total: u64,
+    done: bool,
+}
+
+impl ActiveJob {
+    /// Totals and the phase to show, from the steps; the pen step wins, it is the slow one.
+    fn refresh(&mut self, now: Instant) {
+        self.pos = self.steps.values().map(|s| s.pos).sum();
+        self.total = self.steps.values().map(|s| s.total.max(s.pos)).sum();
+        let active = || self.steps.values().filter(|s| !s.done && s.label != self.label);
+        let pen = active().find(|s| matches!(s.phase, Phase::WritingToPen | Phase::FlushingFlash | Phase::ReadingPen));
+        // Jobs without sub-steps (backup, check, restore) report on their own step.
+        let own = self.steps.values().find(|s| !s.done && s.label == self.label);
+        if let Some(s) = pen.or_else(|| active().next()).or(own) {
+            self.phase = s.phase.clone();
+        }
+        self.samples.push_back((now, self.pos));
+        while self.samples.front().is_some_and(|(ts, _)| now.duration_since(*ts) > Duration::from_secs(3)) {
+            self.samples.pop_front();
+        }
+    }
+
+    /// Labels of the steps running now.
+    fn running(&self) -> Vec<&str> {
+        self.steps.values().filter(|s| !s.done && s.label != self.label).map(|s| s.label.as_str()).collect()
+    }
 }
 
 impl ActiveJob {
@@ -132,6 +166,15 @@ pub struct TiptoiUi {
     pub polled: bool,
     last_poll: Option<Instant>,
     job: Option<ActiveJob>,
+    /// Titles clicked while an install runs join it here.
+    feed: Option<tokio::sync::mpsc::UnboundedSender<Product>>,
+    /// Actions clicked while a job runs; they start one after another.
+    queued: VecDeque<(PathBuf, String, Job)>,
+    /// Pen the running job (and its feed) belongs to.
+    job_root: Option<PathBuf>,
+    /// Titles requested and not finished yet (no second click on them).
+    pending: HashSet<(PathBuf, String)>,
+    parallel: usize,
     pub banner: Option<(bool, String, Instant)>,
     pen_query: String,
     query: String,
@@ -156,6 +199,7 @@ impl TiptoiUi {
         wake: Arc<dyn Fn() + Send + Sync>,
         selected: Option<String>,
         backup_dir: Option<PathBuf>,
+        parallel: usize,
     ) -> Self {
         let (tx, rx) = channel();
         let dir = backup_dir.unwrap_or_else(tiptoi::default_backup_root);
@@ -182,6 +226,11 @@ impl TiptoiUi {
             polled: false,
             last_poll: None,
             job: None,
+            feed: None,
+            queued: VecDeque::new(),
+            job_root: None,
+            pending: HashSet::new(),
+            parallel: parallel.max(1),
             banner: None,
             pen_query: String::new(),
             query: String::new(),
@@ -222,10 +271,25 @@ impl TiptoiUi {
         self.job.is_some()
     }
 
-    pub fn cancel_active(&self) {
+    #[cfg(test)]
+    pub(crate) fn is_polling(&self) -> bool {
+        self.polling
+    }
+
+    /// Stops the running job; what was waiting goes too.
+    pub fn cancel_active(&mut self) {
         if let Some(j) = &self.job {
             j.cancel.store(true, Ordering::Relaxed);
         }
+        self.queued.clear();
+        self.pending.clear();
+        self.feed = None;
+    }
+
+    /// Titles in work on the pen shown now.
+    fn pending_here(&self) -> HashSet<String> {
+        let root = self.pen().map(|p| p.root.clone());
+        self.pending.iter().filter(|(r, _)| Some(r) == root.as_ref()).map(|(_, n)| n.clone()).collect()
     }
 
     /// After a repair or delete, reads only the titles still marked damaged again.
@@ -248,7 +312,7 @@ impl TiptoiUi {
     }
 
     pub fn import_files(&mut self, files: Vec<PathBuf>) {
-        if files.is_empty() || self.job.is_some() {
+        if files.is_empty() {
             return;
         }
         if self.pen().is_none() {
@@ -329,7 +393,32 @@ impl TiptoiUi {
     }
 
     fn start(&mut self, label: &str, job: Job) {
-        let Some(pen) = self.pen().cloned() else { return };
+        let Some(root) = self.pen().map(|p| p.root.clone()) else { return };
+        self.start_on(root, label, job);
+    }
+
+    /// Runs `job` on the pen at `root`, the pen it was clicked on, even when another one is shown.
+    fn start_on(&mut self, root: PathBuf, label: &str, job: Job) {
+        if let Job::Install(list) | Job::Update(list) = &job {
+            self.pending.extend(list.iter().map(|p| (root.clone(), p.name.clone())));
+        }
+        if self.job.is_some() {
+            // Titles join the install running on the same pen; anything else waits its turn.
+            if let (Job::Install(list) | Job::Update(list), Some(feed)) = (&job, &self.feed)
+                && self.job_root.as_ref() == Some(&root)
+                && list.iter().all(|p| feed.send(p.clone()).is_ok())
+            {
+                return;
+            }
+            self.queued.push_back((root, label.to_string(), job));
+            return;
+        }
+        let Some(pen) = self.pens.iter().find(|p| p.root == root).cloned() else {
+            self.pending.retain(|(r, _)| *r != root);
+            self.banner = Some((false, tf!("{label}: the pen is no longer connected", "{label}: Der Stift ist nicht mehr angeschlossen"), Instant::now()));
+            return;
+        };
+        self.job_root = Some(root);
         let cancel = Arc::new(AtomicBool::new(false));
         self.job = Some(ActiveJob {
             label: label.into(),
@@ -340,7 +429,16 @@ impl TiptoiUi {
             started: Instant::now(),
             samples: VecDeque::from([(Instant::now(), 0)]),
             cancel: cancel.clone(),
+            steps: BTreeMap::new(),
         });
+        let more = if matches!(job, Job::Install(_) | Job::Update(_)) {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            self.feed = Some(tx);
+            Some(rx)
+        } else {
+            None
+        };
+        let parallel = self.parallel;
         let wake = self.wake.clone();
         let label = label.to_string();
         let cat = self.catalog.clone().unwrap_or_default();
@@ -365,24 +463,24 @@ impl TiptoiUi {
             let res: anyhow::Result<String> = (|| match job {
                 Job::Install(list) | Job::Update(list) => Self::rt().block_on(async {
                     let c = crate::api::Client::new(1)?.http;
-                    for p in &list {
-                        let t = sink.start(
-                            format!("{} ({})", p.name, p.version),
-                            0,
-                            Phase::Downloading { segments: 1 },
-                            Some("cdn.ravensburger.de".into()),
-                        );
-                        let cached = tiptoi::download_with_progress(&c, p, sink.as_ref(), t, None).await?;
-                        pen.install_title(&cached, p, &cat, sink.as_ref(), t)?;
-                        sink.finish(t, true, format!("{} installed", p.name));
-                    }
-                    let name = list.first().map(|p| p.name.replace('_', " ")).unwrap_or_default();
-                    Ok(match (list.len(), updating) {
-                        (1, true) => tf!("{name} updated", "{name} aktualisiert"),
-                        (1, false) => tf!("{name} installed", "{name} installiert"),
+                    let out = tiptoi::install_many(&c, &pen, &cat, list, more, parallel, sink.clone()).await;
+                    let shown = |k: &str| k.trim_end_matches(".gme").replace('_', " ");
+                    let ok = match (out.done.len(), updating) {
+                        (0, _) => String::new(),
+                        (1, true) => tf!("{} updated", "{} aktualisiert", shown(&out.done[0])),
+                        (1, false) => tf!("{} installed", "{} installiert", shown(&out.done[0])),
                         (n, true) => tf!("{n} titles updated", "{n} Titel aktualisiert"),
                         (n, false) => tf!("{n} titles installed", "{n} Titel installiert"),
-                    })
+                    };
+                    if sink.is_cancelled() {
+                        anyhow::bail!("{}", t("cancelled", "abgebrochen"));
+                    }
+                    if out.failed.is_empty() {
+                        return Ok(ok);
+                    }
+                    let failed: Vec<String> = out.failed.iter().map(|(k, e)| format!("{}: {e}", shown(k))).collect();
+                    let failed = tf!("failed: {}", "fehlgeschlagen: {}", failed.join("; "));
+                    anyhow::bail!("{}", if ok.is_empty() { failed } else { format!("{ok}, {failed}") })
                 }),
                 Job::Import(files) => {
                     let mut n = 0usize;
@@ -490,35 +588,42 @@ impl TiptoiUi {
                     let now = Instant::now();
                     if let Some(j) = &mut self.job {
                         match ev {
-                            ProgressEvent::Start { label, total, phase, host, .. } => {
-                                j.label = label;
-                                j.total = total;
-                                j.phase = phase;
+                            ProgressEvent::Start { id, label, total, phase, host } => {
                                 if host.is_some() {
                                     j.host = host;
                                 }
-                                j.pos = 0;
-                                j.samples = VecDeque::from([(now, 0)]);
+                                j.steps.insert(id, Step { label, phase, pos: 0, total, done: false });
                             }
-                            ProgressEvent::Phase { phase, .. } => j.phase = phase,
-                            ProgressEvent::Length { total, .. } => j.total = total,
-                            ProgressEvent::Advance { delta, .. } => {
-                                j.pos = j.pos.saturating_add(delta);
-                                j.samples.push_back((now, j.pos));
-                                while j
-                                    .samples
-                                    .front()
-                                    .is_some_and(|(ts, _)| now.duration_since(*ts) > Duration::from_secs(3))
-                                {
-                                    j.samples.pop_front();
+                            ProgressEvent::Phase { id, phase } => {
+                                if let Some(s) = j.steps.get_mut(&id) {
+                                    s.phase = phase;
                                 }
                             }
-                            ProgressEvent::Position { pos, .. } => {
-                                j.pos = pos;
-                                j.samples.push_back((now, j.pos));
+                            ProgressEvent::Length { id, total } => {
+                                if let Some(s) = j.steps.get_mut(&id) {
+                                    s.total = total;
+                                }
                             }
-                            ProgressEvent::Finish { .. } | ProgressEvent::Log { .. } => {}
+                            ProgressEvent::Advance { id, delta } => {
+                                if let Some(s) = j.steps.get_mut(&id) {
+                                    s.pos = s.pos.saturating_add(delta);
+                                }
+                            }
+                            ProgressEvent::Position { id, pos } => {
+                                if let Some(s) = j.steps.get_mut(&id) {
+                                    s.pos = pos;
+                                }
+                            }
+                            ProgressEvent::Finish { id, .. } => {
+                                if let Some(s) = j.steps.get_mut(&id) {
+                                    s.done = true;
+                                    s.total = s.total.max(s.pos);
+                                    s.pos = s.total;
+                                }
+                            }
+                            ProgressEvent::Log { .. } => {}
                         }
+                        j.refresh(now);
                     }
                 }
                 Msg::Damaged(root, list) => {
@@ -527,6 +632,14 @@ impl TiptoiUi {
                 }
                 Msg::Done(r) => {
                     self.job = None;
+                    self.feed = None;
+                    self.job_root = None;
+                    self.pending.clear();
+                    for (root, _, job) in &self.queued {
+                        if let Job::Install(list) | Job::Update(list) = job {
+                            self.pending.extend(list.iter().map(|p| (root.clone(), p.name.clone())));
+                        }
+                    }
                     self.recheck_damaged();
                     self.banner = Some(match r {
                         Ok(m) => (true, m, Instant::now()),
@@ -537,6 +650,9 @@ impl TiptoiUi {
                     // Read the titles again but keep showing the old list until they arrive.
                     self.reload_titles();
                     self.poll_pens();
+                    if let Some((root, label, job)) = self.queued.pop_front() {
+                        self.start_on(root, &label, job);
+                    }
                 }
             }
         }
@@ -719,6 +835,8 @@ impl TiptoiUi {
     }
 
     pub fn job_bar(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let queued: Vec<String> = self.queued.iter().map(|(_, l, _)| l.clone()).collect();
+        let mut cancel_all = false;
         let Some(j) = &self.job else { return };
         let cancel = j.cancel.clone();
         let speed = j.speed_bps();
@@ -733,6 +851,7 @@ impl TiptoiUi {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button(t("Cancel", "Abbrechen")).clicked() {
                         cancel.store(true, Ordering::Relaxed);
+                        cancel_all = true;
                     }
                     if let Some(secs) = eta {
                         ui.label(egui::RichText::new(tf!("ETA {secs}s", "noch {secs} s")).color(p.muted).size(12.0));
@@ -751,6 +870,20 @@ impl TiptoiUi {
                 human(j.pos),
                 human(j.total)
             )));
+            // What runs side by side right now, and what comes next.
+            let running = j.running();
+            if !running.is_empty() {
+                let shown: Vec<&str> = running.iter().take(4).copied().collect();
+                let more = running.len().saturating_sub(shown.len());
+                let mut line = shown.join("  ·  ");
+                if more > 0 {
+                    line.push_str(&tf!("  ·  {more} more", "  ·  {more} weitere"));
+                }
+                ui.label(egui::RichText::new(line).size(11.5).color(p.muted));
+            }
+            if !queued.is_empty() {
+                ui.label(egui::RichText::new(tf!("Next: {}", "Danach: {}", queued.join(", "))).size(11.5).color(p.muted));
+            }
             if let Some(d) = stall {
                 let phase_secs = j.started.elapsed().as_secs_f32();
                 if let Some(msg) = tiptoi_stall_note(
@@ -764,6 +897,11 @@ impl TiptoiUi {
                 }
             }
         });
+        // Cancel means stop: what was waiting goes too.
+        if cancel_all {
+            self.queued.clear();
+            self.pending.clear();
+        }
     }
 
     fn no_pen(&self, ui: &mut egui::Ui, p: &Palette) -> bool {
@@ -787,9 +925,11 @@ impl TiptoiUi {
         if self.no_pen(ui, p) {
             return;
         }
-        let busy = self.job.is_some();
+        // Nothing waits for a running job: new titles join it, other actions queue behind it.
+        let busy = false;
+        let pending = self.pending_here();
         let pen = self.pen().cloned().unwrap();
-        let outdated = self.outdated();
+        let outdated: Vec<Product> = self.outdated().into_iter().filter(|p| !pending.contains(&p.name)).collect();
         let junk_bytes: u64 = self.junk.iter().map(|(_, s)| *s).sum();
         let junk_count = self.junk.len();
         let mut import_paths = Vec::new();
@@ -889,7 +1029,11 @@ impl TiptoiUi {
             .map(|t| (t.file.clone(), self.catalog.as_ref().and_then(|c| c.match_installed(t)).cloned()))
             .collect();
         if !broken.is_empty() {
-            let fixable: Vec<Product> = broken.iter().filter_map(|(_, k)| k.clone()).collect();
+            let fixable: Vec<Product> = broken
+                .iter()
+                .filter_map(|(_, k)| k.clone())
+                .filter(|k| !pending.contains(&k.name))
+                .collect();
             let mut fix_all = false;
             egui::Frame::NONE
                 .fill(p.danger_soft)
@@ -971,7 +1115,10 @@ impl TiptoiUi {
             let outdated = title_outdated(t, cat.as_ref()) || (broken.is_some() && known.is_some());
             let sub = format!("{} · {}", category_label(t, known.as_ref()), human(t.size));
             let mut buttons = |ui: &mut egui::Ui| {
-                if let Some(a) = title_buttons(ui, p, t, known.as_ref(), outdated, broken.is_some(), busy, confirm) {
+                let in_work = busy || known.as_ref().is_some_and(|k| pending.contains(&k.name));
+                if in_work {
+                    pill(ui, crate::lang::t("In progress", "In Arbeit"), p.accent, p.accent_soft);
+                } else if let Some(a) = title_buttons(ui, p, t, known.as_ref(), outdated, broken.is_some(), busy, confirm) {
                     act = Some(a);
                 }
             };
@@ -1068,7 +1215,9 @@ impl TiptoiUi {
         }
         ui.add_space(8.0);
 
-        let busy = self.job.is_some();
+        // Nothing waits for a running job: new titles join it, other actions queue behind it.
+        let busy = false;
+        let pending = self.pending_here();
         let active_pen = self.pen().cloned();
         let have_pen = active_pen.is_some();
         let supports_create = active_pen.as_ref().is_none_or(|x| x.log.rev.supports_create());
@@ -1113,7 +1262,9 @@ impl TiptoiUi {
                 }
             };
             let mut buttons = |ui: &mut egui::Ui| {
-                if *outdated {
+                if pending.contains(&pr.name) {
+                    pill(ui, t("In progress", "In Arbeit"), p.accent, p.accent_soft);
+                } else if *outdated {
                     if ui.add_enabled(!busy, primary_button(p, t("Update", "Aktualisieren"))).clicked() {
                         install = Some(pr.clone());
                     }
@@ -1151,7 +1302,8 @@ impl TiptoiUi {
     }
 
     fn backups(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let busy = self.job.is_some();
+        // Actions clicked while a job runs queue behind it.
+        let busy = false;
         let active = self.pen().cloned();
         let cat_fw = self.catalog.as_ref().and_then(|c| c.firmware.clone());
 

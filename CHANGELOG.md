@@ -2,6 +2,17 @@
 
 All notable changes to Project Otter. Versions follow [semantic versioning](https://semver.org).
 
+## 0.9.1 (2026-12-19)
+
+### Changed
+- **Faster transfers.** Several titles download at the same time while finished ones go onto the pen, one at a time. tiptoi titles, Tessloff and Kondoo books all work this way; Kondoo books are unpacked in parallel too, and run alongside Tessloff books during a sync.
+- **No waiting for a running transfer.** Buttons stay usable: titles you add join the transfer that is running, other actions wait their turn and show under **Danach** / **Next**. Titles already on their way show **In Arbeit** / **In progress**.
+- One progress bar for the whole transfer, with what runs side by side right now.
+
+### Fixed
+- **Sichern** (back up) can be cancelled, leaves nothing behind when cancelled, and says it reads from the pen instead of writing to it. Each file is read once instead of twice.
+- Cancel also clears what was waiting.
+
 ## 0.9.0 (2026-12-18)
 
 ### New

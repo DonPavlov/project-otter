@@ -10,6 +10,7 @@ mod kondoo;
 mod netcache;
 mod paths;
 mod pen;
+mod pipeline;
 mod progress;
 mod recordings;
 mod lang;
@@ -418,16 +419,11 @@ async fn run_cli(pen_arg: Option<PathBuf>, connections: usize, cmd: Cmd) -> Resu
             }
             let _w = Pen::write_guard(&pen.root).map_err(anyhow::Error::msg)?;
             let n = p.total_jobs();
-            let ok = sync::run(
-                &pen,
-                &api,
-                p.tess.jobs,
-                o.parallel,
-                o.keep_cache,
-                sink.clone(),
-            )
-            .await?
-                + sync::run_kondoo(&pen, &api, p.kondoo, o.keep_cache, sink.clone()).await;
+            let (ok_t, ok_k) = tokio::join!(
+                sync::run(&pen, &api, p.tess.jobs, o.parallel, o.keep_cache, sink.clone()),
+                sync::run_kondoo(&pen, &api, p.kondoo, o.parallel, o.keep_cache, sink.clone()),
+            );
+            let ok = ok_t? + ok_k;
             println!(
                 "{ok}/{n} done. Wait for the pen to finish before unplugging (or `sync` the disk)."
             );
@@ -524,8 +520,11 @@ async fn run_cli(pen_arg: Option<PathBuf>, connections: usize, cmd: Cmd) -> Resu
                 tess: plan.clone(),
                 kondoo: kon.clone(),
             });
-            let ok = sync::run(&pen, &api, plan.jobs, parallel, keep_cache, sink.clone()).await?
-                + sync::run_kondoo(&pen, &api, kon, keep_cache, sink.clone()).await;
+            let (ok_t, ok_k) = tokio::join!(
+                sync::run(&pen, &api, plan.jobs, parallel, keep_cache, sink.clone()),
+                sync::run_kondoo(&pen, &api, kon, parallel, keep_cache, sink.clone()),
+            );
+            let ok = ok_t? + ok_k;
             println!("{ok} book(s) added.");
         }
         Cmd::Remove { mids, yes } => {

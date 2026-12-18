@@ -2,6 +2,7 @@
 
 use crate::pen::human;
 use crate::progress::{CliSink, Phase, ProgressSink};
+use std::sync::Arc;
 use crate::tiptoi::{self, Catalog, FirmwareStatus, Product, TiptoiPen};
 use anyhow::{Result, bail};
 use clap::Subcommand;
@@ -106,39 +107,45 @@ fn resolve<'a>(cat: &'a Catalog, t: &str) -> Result<&'a Product> {
     }
 }
 
-async fn install(
+/// Several downloads at once, one verified write at a time (see `tiptoi::install_many`).
+async fn install_all(
     client: &reqwest::Client,
     pen: &TiptoiPen,
-    p: &Product,
+    todo: Vec<Product>,
     cat: &Catalog,
-    sink: &dyn ProgressSink,
+    sink: &Arc<dyn ProgressSink>,
 ) -> Result<()> {
-    if p.is_create() && !pen.log.rev.supports_create() {
-        eprintln!(
-            "note: '{}' is a CREATE title, and {} ({}) has no microphone.",
-            p.name,
-            pen.display_name(),
-            pen.log.rev.label()
-        );
+    for p in &todo {
+        if p.is_create() && !pen.log.rev.supports_create() {
+            eprintln!(
+                "note: '{}' is a CREATE title, and {} ({}) has no microphone.",
+                p.name,
+                pen.display_name(),
+                pen.log.rev.label()
+            );
+        }
     }
-    let tid = sink.start(
-        format!("{} ({})", p.name, p.version),
-        0,
-        Phase::Connecting,
-        Some("cdn.ravensburger.de".into()),
-    );
-    let cached = tiptoi::download_with_progress(client, p, sink, tid, None).await?;
-    pen.install_title(&cached, p, cat, sink, tid)?;
-    sink.finish(tid, true, format!("{} installed", p.name));
-    println!("installed {}", p.file_name());
+    let out = tiptoi::install_many(client, pen, cat, todo, None, PARALLEL, sink.clone()).await;
+    for k in &out.done {
+        println!("installed {k}");
+    }
+    for (k, e) in &out.failed {
+        eprintln!("failed {k}: {e}");
+    }
+    if !out.failed.is_empty() {
+        bail!("{} title(s) failed", out.failed.len());
+    }
     Ok(())
 }
+
+/// Titles downloaded at once; the pen is written one title at a time anyway.
+const PARALLEL: usize = 3;
 
 pub async fn run(pen_arg: Option<PathBuf>, action: TipAction) -> Result<()> {
     let want = pen_arg.as_ref().map(|p| p.to_string_lossy().into_owned());
     let client = crate::api::Client::new(1)?.http;
-    let sink_impl = CliSink::new();
-    let sink: &dyn ProgressSink = &sink_impl;
+    let shared: Arc<dyn ProgressSink> = Arc::new(CliSink::new());
+    let sink: &dyn ProgressSink = shared.as_ref();
     let pen = || {
         let p = TiptoiPen::select(want.as_deref())?;
         tiptoi::record_tiptoi_seen(&p, None);
@@ -237,9 +244,7 @@ pub async fn run(pen_arg: Option<PathBuf>, action: TipAction) -> Result<()> {
                 .iter()
                 .map(|t| resolve(&cat, t))
                 .collect::<Result<_>>()?;
-            for t in todo {
-                install(&client, &p, t, &cat, sink).await?;
-            }
+            install_all(&client, &p, todo.into_iter().cloned().collect(), &cat, &shared).await?;
         }
         TipAction::Import { files } => {
             let p = pen()?;
@@ -292,9 +297,7 @@ pub async fn run(pen_arg: Option<PathBuf>, action: TipAction) -> Result<()> {
             if todo.is_empty() {
                 println!("everything is up to date");
             }
-            for t in todo {
-                install(&client, &p, t, &cat, sink).await?;
-            }
+            install_all(&client, &p, todo.into_iter().cloned().collect(), &cat, &shared).await?;
         }
         TipAction::Check { redownload, delete } => {
             let p = pen()?;
@@ -310,17 +313,23 @@ pub async fn run(pen_arg: Option<PathBuf>, action: TipAction) -> Result<()> {
             }
             let cat = if redownload { Some(tiptoi::load_catalog(&client, false).await?) } else { None };
             let mut left = 0;
+            let mut again = Vec::new();
             for (file, _) in &damaged {
                 let inst = p.installed().into_iter().find(|i| &i.file == file);
                 let known = cat.as_ref().zip(inst.as_ref()).and_then(|(c, i)| c.match_installed(i));
-                if let (Some(c), Some(k)) = (&cat, known) {
-                    install(&client, &p, k, c, sink).await?;
+                if let Some(k) = known {
+                    again.push(k.clone());
                 } else if delete {
                     p.delete(file)?;
                     println!("deleted {file}");
                 } else {
                     left += 1;
                 }
+            }
+            if let Some(c) = &cat
+                && !again.is_empty()
+            {
+                install_all(&client, &p, again, c, &shared).await?;
             }
             if left > 0 {
                 println!(

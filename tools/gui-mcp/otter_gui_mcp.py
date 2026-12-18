@@ -14,6 +14,8 @@ tesseract with German data, and wine for the Windows build.
 """
 
 import base64
+import concurrent.futures
+import fcntl
 import hashlib
 import http.server
 import json
@@ -177,13 +179,6 @@ def winpath(p, win):
 
 # ------------------------------------------------------------------ session
 
-def free_display():
-    for n in range(91, 140):
-        if not Path(f"/tmp/.X11-unix/X{n}").exists() and not Path(f"/tmp/.X{n}-lock").exists():
-            return n
-    raise RuntimeError("no free X display")
-
-
 class Session:
     def __init__(self):
         self.xvfb = self.app = self.fx = None
@@ -197,9 +192,21 @@ class Session:
         self.record_to = None
         self.shots = Path(tempfile.mkdtemp(prefix="otter-shots-"))
         self.n = 0
+        self._ocr_cache = (0.0, [])
 
     def run(self, *cmd, check=True, **kw):
         return subprocess.run(cmd, env=self.env, check=check, capture_output=True, text=True, **kw)
+
+    def _a11y_socket_alive(self, addr):
+        if not addr.startswith("unix:path="):
+            return False
+        sock_path = addr.split("=", 1)[1].split(",", 1)[0]
+        try:
+            with socket.socket(socket.AF_UNIX) as u:
+                u.connect(sock_path)
+            return True
+        except OSError:
+            return False
 
     def start_a11y(self):
         """Private session bus with the AT-SPI bus and registry, accessibility switched on."""
@@ -209,18 +216,58 @@ class Session:
             if m:
                 self.env[k] = m.group(1)
         self.dbus_pid = int(self.env.get("DBUS_SESSION_BUS_PID", 0)) or None
+        launcher = None
         for exe in ("/usr/lib/at-spi-bus-launcher", "/usr/libexec/at-spi-bus-launcher"):
             if Path(exe).exists():
-                self.helpers.append(subprocess.Popen([exe, "--launch-immediately"], env=self.env,
-                                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                launcher = subprocess.Popen([exe, "--launch-immediately"], env=self.env,
+                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.helpers.append(launcher)
                 break
-        time.sleep(1)
-        for exe in ("/usr/lib/at-spi2-registryd", "/usr/libexec/at-spi2-registryd"):
+        addr = ""
+        if launcher:
+            end = time.time() + 1.5
+            while time.time() < end and launcher.poll() is None:
+                r = self.run("dbus-send", "--session", "--print-reply", "--dest=org.a11y.Bus",
+                             "/org/a11y/bus", "org.a11y.Bus.GetAddress", check=False)
+                m = re.search(r'string "([^"]+)"', r.stdout)
+                if m:
+                    addr = m.group(1)
+                    break
+                time.sleep(0.1)
+        if not launcher or launcher.poll() is not None or not self._a11y_socket_alive(addr):
+            if launcher and launcher.poll() is None:
+                launcher.terminate()
+                launcher.wait()
+                self.helpers.remove(launcher)
+            sock = Path(self.env["XDG_RUNTIME_DIR"]) / "at-spi-bus"
+            sock.unlink(missing_ok=True)
+            addr = f"unix:path={sock}"
+            cfg = next((p for p in ("/usr/share/defaults/at-spi2/accessibility.conf",
+                                    "/etc/at-spi2/accessibility.conf") if Path(p).exists()), None)
+            bus_cmd = ["dbus-daemon", f"--config-file={cfg}" if cfg else "--session",
+                       "--nofork", f"--address={addr}"]
+            self.helpers.append(subprocess.Popen(bus_cmd, env=self.env,
+                                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            end = time.time() + 1.0
+            while time.time() < end and not sock.exists():
+                time.sleep(0.05)
+            if Path(SYS_PY).exists():
+                self.helpers.append(subprocess.Popen([SYS_PY, str(TREE), "--bus", addr], env=self.env,
+                                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                end = time.time() + 1.0
+                while time.time() < end:
+                    r = self.run("dbus-send", "--session", "--print-reply", "--dest=org.a11y.Bus",
+                                 "/org/a11y/bus", "org.a11y.Bus.GetAddress", check=False)
+                    if "string" in r.stdout:
+                        break
+                    time.sleep(0.05)
+        self.env["AT_SPI_BUS_ADDRESS"] = addr
+        for exe in ("/usr/lib/at-spi2-registryd", "/usr/libexec/at-spi2-registryd",
+                    "/usr/lib/at-spi2-core/at-spi2-registryd"):
             if Path(exe).exists():
                 self.helpers.append(subprocess.Popen([exe], env=self.env,
                                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
                 break
-        time.sleep(0.5)
         self.run("dbus-send", "--session", "--print-reply", "--dest=org.a11y.Bus", "/org/a11y/bus",
                  "org.freedesktop.DBus.Properties.Set", "string:org.a11y.Status", "string:IsEnabled",
                  "variant:boolean:true", check=False)
@@ -245,33 +292,48 @@ class Session:
         pens = {"both": ("tiptoi", "bookii"), "tiptoi": ("tiptoi",), "bookii": ("bookii",), "none": ()}[scenario]
         self.fx = Fixture(pens)
         self.fx.config(language, store, win)
-        n = free_display()
-        self.display = f":{n}"
-        self.xvfb = subprocess.Popen(["Xvfb", self.display, "-screen", "0", f"{SIZE[0]}x{SIZE[1]}x24", "-nolisten", "tcp"],
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(50):
-            if Path(f"/tmp/.X11-unix/X{n}").exists():
-                break
-            time.sleep(0.1)
+        with open("/tmp/otter-xvfb.lock", "w") as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            n = next((i for i in range(91, 160)
+                      if not Path(f"/tmp/.X11-unix/X{i}").exists() and not Path(f"/tmp/.X{i}-lock").exists()), None)
+            if n is None:
+                raise RuntimeError("no free X display")
+            self.display = f":{n}"
+            self.xvfb = subprocess.Popen(
+                ["Xvfb", self.display, "-screen", "0", f"{SIZE[0]}x{SIZE[1]}x24", "-nolisten", "tcp"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(60):
+                if Path(f"/tmp/.X11-unix/X{n}").exists() or self.xvfb.poll() is not None:
+                    break
+                time.sleep(0.05)
+            if self.xvfb.poll() is not None:
+                raise RuntimeError(f"Xvfb failed on {self.display}")
         if self.record_to and shutil.which("ffmpeg"):
             self.recorder = subprocess.Popen(
                 ["ffmpeg", "-loglevel", "error", "-y", "-f", "x11grab", "-framerate", "8",
                  "-video_size", f"{SIZE[0]}x{SIZE[1]}", "-i", self.display, "-pix_fmt", "yuv420p",
                  "-vf", "crop=1296:860:0:0", str(self.record_to)],
                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        drop = ("WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS")
+        drop = ("WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "NO_AT_BRIDGE")
         self.env = {k: v for k, v in os.environ.items() if k not in drop}
         self.env["DISPLAY"] = self.display
-        self.start_a11y()
+        xdg_data = self.fx.dir / "xdg-data"
+        xdg_cache = self.fx.dir / "xdg-cache"
+        xdg_run = self.fx.dir / "xdg-run"
+        for d, mode in ((xdg_data, 0o755), (xdg_cache, 0o755), (xdg_run, 0o700)):
+            d.mkdir(parents=True, exist_ok=True)
+            os.chmod(d, mode)
+        self.env.update(XDG_DATA_HOME=str(xdg_data), XDG_CACHE_HOME=str(xdg_cache), XDG_RUNTIME_DIR=str(xdg_run))
+        if not win:
+            self.start_a11y()
         env = dict(self.env, LIBGL_ALWAYS_SOFTWARE="1", RUST_BACKTRACE="1", **self.fx.env(win))
-        # Menu entries and icons go to the temp folder, never the user's desktop; an AppImage
-        # runs without FUSE and past AppImageLauncher, which would move and integrate it.
-        env.update(XDG_DATA_HOME=str(self.fx.dir / "xdg-data"), APPIMAGELAUNCHER_DISABLE="1")
+        # AppImage runs without FUSE and past AppImageLauncher, which would move and integrate it.
+        env["APPIMAGELAUNCHER_DISABLE"] = "1"
         if exe.name.lower().endswith(".appimage"):
             env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
         cmd = [str(exe)]
         if win:
-            prefix = Path.home() / ".cache/otter-gui-mcp/wine"
+            prefix = Path(os.environ.get("OTTER_GUI_WINEPREFIX") or Path.home() / ".cache/otter-gui-mcp/wine")
             prefix.mkdir(parents=True, exist_ok=True)
             env.update(WINEPREFIX=str(prefix), WINEDEBUG="-all", WINEDLLOVERRIDES="winemenubuilder.exe=d")
             cmd = ["wine", str(exe)]
@@ -287,10 +349,13 @@ class Session:
             time.sleep(0.5)
         else:
             raise RuntimeError(f"no Otter window after {int(deadline)}s:\n{self.app_log()}")
-        time.sleep(2)
-        self.tree()  # the first request switches the app's accessibility on
-        time.sleep(1)
-        self.has_tree = bool(self.tree())
+        self.has_tree = False
+        if not win:
+            for _ in range(15):
+                if self.tree():
+                    self.has_tree = True
+                    break
+                time.sleep(0.2)
         return {"accessibility": self.has_tree, "display": self.display, "exe": str(exe), "fixture": str(self.fx.dir),
                 "pens": {k: str(v) for k, v in self.fx.pens.items()}}
 
@@ -322,31 +387,41 @@ class Session:
     def ocr(self):
         """Words on screen by OCR: [{text, x, y, w, h, line}] in screen pixels. Two passes, merged:
         background removed (text on coloured buttons and pills) and plain grayscale."""
+        if time.monotonic() - self._ocr_cache[0] < 0.45:
+            return self._ocr_cache[1]
         shot = self.screenshot("ocr")
-        passes = {
-            "bg": (3, ["-resize", "300%", "-colorspace", "Gray", "(", "+clone", "-statistic", "Median", "15x15", ")",
+        passes = [
+            ("bg", 3, ["-resize", "300%", "-colorspace", "Gray", "(", "+clone", "-statistic", "Median", "15x15", ")",
                        "-compose", "difference", "-composite", "-normalize", "-negate"]),
-            "gray": (2, ["-colorspace", "Gray", "-negate", "-resize", "200%"]),
-        }
-        procs = []
-        for name, (scale, args) in passes.items():
-            img = shot.with_suffix(f".{name}.png")
-            subprocess.run([MAGICK, str(shot), *args, str(img)], check=True, capture_output=True)
-            procs.append((name, scale, img, subprocess.Popen(
-                ["tesseract", str(img), "-", "-l", "deu", "--psm", "11", "tsv"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)))
+            ("gray", 2, ["-colorspace", "Gray", "-negate", "-resize", "200%"]),
+        ]
+
+        def run_pass(spec):
+            name, scale, args = spec
+            p1 = subprocess.Popen([MAGICK, str(shot), *args, "pgm:-"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            p2 = subprocess.Popen(["tesseract", "stdin", "-", "-l", "deu", "--psm", "11", "tsv"],
+                                  stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+            p1.stdout.close()
+            tsv = p2.communicate()[0]
+            if p1.wait() != 0:
+                raise RuntimeError(f"{MAGICK} failed for OCR pass {name}")
+            return name, scale, tsv
+
         words = []
-        for name, scale, img, proc in procs:
-            tsv = proc.communicate()[0]
-            img.unlink(missing_ok=True)
+        try:
+            with concurrent.futures.ThreadPoolExecutor(2) as ex:
+                results = list(ex.map(run_pass, passes))
+        finally:
+            shot.unlink(missing_ok=True)
+        for name, scale, tsv in results:
             for row in tsv.splitlines()[1:]:
                 c = row.split("\t")
                 if len(c) != 12 or not c[11].strip() or float(c[10]) < 30:
                     continue
-                w = {"text": c[11].strip(), "x": int(c[6]) // scale, "y": int(c[7]) // scale,
-                     "w": int(c[8]) // scale, "h": int(c[9]) // scale, "line": (name, c[2], c[3], c[4])}
-                words.append(w)  # passes stay separate, so phrases match within one
-        shot.unlink(missing_ok=True)
+                words.append({"text": c[11].strip(), "x": int(c[6]) // scale, "y": int(c[7]) // scale,
+                              "w": int(c[8]) // scale, "h": int(c[9]) // scale, "line": (name, c[2], c[3], c[4])})
+        self._ocr_cache = (time.monotonic(), words)
         return words
 
     def find(self, text, nth=0, role=None):
@@ -398,6 +473,7 @@ class Session:
 
     def wait_for(self, text, timeout=30, gone=False, role=None):
         end = time.time() + timeout
+        delay = 0.25 if self.has_tree else 0.8
         while True:
             self.need()
             found = self.find(text, role=role)
@@ -405,17 +481,20 @@ class Session:
                 return found or True
             if time.time() > end:
                 return False
-            time.sleep(1)
+            time.sleep(delay)
 
     def click(self, x=None, y=None, text=None, nth=0, role=None):
         self.need()
         if text is not None or role is not None:
-            pos = self.wait_for(text, timeout=15, role=role) and self.find(text, nth, role)
-            if not pos:
+            pos = self.wait_for(text, timeout=15, role=role)
+            if pos and nth > 0:
+                pos = self.find(text, nth, role)
+            if not isinstance(pos, tuple):
                 raise RuntimeError(f"{text or role!r} not on screen; seen:\n{self.screen_text()[:1500]}")
             x, y = pos
         self.run("xdotool", "mousemove", "--sync", str(x), str(y), "click", "1")
-        time.sleep(1.2)
+        self._ocr_cache = (0.0, [])
+        time.sleep(0.35 if self.has_tree else 1.0)
         return x, y
 
     def type(self, text):
@@ -423,17 +502,20 @@ class Session:
         win = self.run("xdotool", "search", "--name", "Project Otter").stdout.split()[0]
         self.run("xdotool", "windowfocus", "--sync", win, check=False)
         self.run("xdotool", "type", "--delay", "60", text)
+        self._ocr_cache = (0.0, [])
         time.sleep(1)
 
     def key(self, keys):
         self.need()
         self.run("xdotool", "key", keys)
+        self._ocr_cache = (0.0, [])
         time.sleep(0.8)
 
     def scroll(self, x, y, direction="down", amount=3):
         self.need()
         self.run("xdotool", "mousemove", "--sync", str(x), str(y), "click", "--repeat", str(amount),
                  "5" if direction == "down" else "4")
+        self._ocr_cache = (0.0, [])
         time.sleep(0.8)
 
     def cover_pixels(self):
@@ -485,6 +567,7 @@ class Session:
         if self.fx:
             self.fx.close()
         self.app = self.xvfb = self.fx = self.log = None
+        self._ocr_cache = (0.0, [])
 
 
 # ------------------------------------------------------------------ MCP
@@ -628,21 +711,22 @@ def smoke(platform, out_dir, binary=None, record=False):
         check("outdated title listed", s.wait_for("Weltkarte"))
         end = time.time() + 30
         while time.time() < end and s.cover_pixels() < 5000:
-            time.sleep(1)
+            time.sleep(0.25)
         px = s.cover_pixels()
         print(f"       test cover: {px} px", flush=True)
         check("cover downloaded and drawn", px >= 5000)
-        check("update offered", s.wait_for(t("1 Update", "1 Update")))
+        badge = "1 Update" if s.has_tree else t("Update all (1)", "Alle aktualisieren (1)")
+        check("update offered", s.wait_for(badge))
         before = {f["file"]: f["gme_date"] for f in s.fx.files("tiptoi")}
         check("old Weltkarte on pen", before.get("Weltkarte.gme") == "20130417")
         s.click(text=t("Update", "Aktualisieren"))
         end = time.time() + 60
         while time.time() < end and {f["file"]: f["gme_date"] for f in s.fx.files("tiptoi")}.get("Weltkarte.gme") != "20141105":
-            time.sleep(1)
+            time.sleep(0.25)
         after = {f["file"]: f["gme_date"] for f in s.fx.files("tiptoi")}
         check("Weltkarte written to the pen (2014-11-05)", after.get("Weltkarte.gme") == "20141105")
         check("other title untouched", after.get("QuizSport.gme") == "20190101")
-        check("update badge gone", s.wait_for("1 Update", gone=True))
+        check("update badge gone", s.wait_for(badge, gone=True))
         check("success message shown", s.wait_for(t("Weltkarte updated", "Weltkarte aktualisiert"), 10))
         s.screenshot("updated")
         # The message goes after a few seconds and moves the page up; clicks wait for that.
@@ -662,13 +746,15 @@ def smoke(platform, out_dir, binary=None, record=False):
         s.click(text="BOOKii")
         check("BOOKii pen books shown", s.wait_for("Bauernhof", 30))
         s.screenshot("bookii")
-        time.sleep(2)
+        if record:
+            time.sleep(2)
     finally:
         s.stop()
     return steps
 
 
 def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     args = sys.argv[1:]
     if not args:
         serve()
@@ -679,14 +765,23 @@ def main():
     out = Path(args[args.index("--out") + 1]) if "--out" in args else Path(tempfile.mkdtemp(prefix="otter-smoke-"))
     binary = args[args.index("--bin") + 1] if "--bin" in args else None
     which = next((a for a in args[1:] if a in ("linux", "windows", "all")), "linux")
-    failed = False
-    for platform in (["linux", "windows"] if which == "all" else [which]):
+    platforms = ["linux", "windows"] if which == "all" else [which]
+    record = "--record" in args
+
+    def run_one(platform):
         try:
-            steps = smoke(platform, out, binary, "--record" in args)
+            steps = smoke(platform, out, binary, record)
             print(f"{platform}: {len(steps)} checks passed", flush=True)
+            return True
         except Exception as e:
-            failed = True
             print(f"{platform}: FAILED: {e}", flush=True)
+            return False
+
+    if len(platforms) > 1:
+        with concurrent.futures.ThreadPoolExecutor(len(platforms)) as ex:
+            failed = not all(ex.map(run_one, platforms))
+    else:
+        failed = not run_one(platforms[0])
     print(f"screenshots: {out}")
     sys.exit(1 if failed else 0)
 

@@ -135,7 +135,7 @@ impl Fixture {
         let cfg = AppConfig {
             update_url: String::new(),
             auto_check_app_update: false,
-            include_kondoo: false,
+            include_kondoo: self.path("home/cache/kondoo.json").is_file(),
             error_reports: Some(false),
             recordings_dir: Some(self.path("recordings")),
             tiptoi_backup_dir: Some(self.path("backups")),
@@ -192,7 +192,7 @@ fn wait(h: &mut App, what: &str, cond: impl Fn(&App) -> bool) {
             return;
         }
         assert!(Instant::now() < end, "timed out waiting for {what}; on screen: {:?}", labels(h));
-        std::thread::sleep(Duration::from_millis(30));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -207,14 +207,48 @@ fn gone(h: &mut App, text: &str) {
 /// Clicks like a mouse at the widget's centre, so frames and cards that sense clicks work too.
 fn click(h: &mut App, text: &str) {
     wait_text(h, text);
+    settle(h, |h| find(h, text).and_then(|n| n.raw_bounds()));
     find(h, text).unwrap().simulate_click();
     h.run_steps(3);
 }
 
 fn click_exact(h: &mut App, text: &str) {
     wait(h, &format!("{text:?}"), |h| h.query_all_by_label(text).next().is_some());
+    settle(h, |h| h.query_all_by_label(text).next().and_then(|n| n.raw_bounds()));
     h.query_all_by_label(text).next().unwrap().simulate_click();
     h.run_steps(3);
+}
+
+/// Steps until the widget is at the same place in two frames in a row: under load a cover or a
+/// message arriving can move it between finding it and clicking, and the click would miss.
+fn settle(h: &mut App, bounds: impl Fn(&App) -> Option<egui::accesskit::Rect>) {
+    let mut last = bounds(h);
+    for _ in 0..200 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+        let now = bounds(h);
+        if now.is_some() && now == last {
+            return;
+        }
+        last = now;
+    }
+}
+
+/// Clicks `text` until `cond` holds: under load a frame can move the widget between finding it
+/// and the click, and the click lands next to it.
+fn click_until(h: &mut App, text: &str, what: &str, cond: impl Fn(&App) -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !cond(h) {
+        assert!(Instant::now() < end, "timed out waiting for {what}; on screen: {:?}", labels(h));
+        if let Some(n) = h.query_all_by_label(text).next() {
+            n.simulate_click();
+        }
+        let retry = Instant::now() + Duration::from_secs(2);
+        while !cond(h) && Instant::now() < retry {
+            h.step();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 /// Types into the `nth` text field on screen (egui gives hint texts no accessible name).
@@ -249,6 +283,15 @@ fn bookii_pen_catalog_search_and_views() {
     wait_text(&mut h, "All Catalogs");
 }
 
+fn re_poll(h: &mut App) {
+    let s = h.state_mut();
+    s.bookii_polled = false;
+    s.last_pen_poll = Instant::now() - Duration::from_secs(3);
+    s.tip.poll_pens();
+    wait(h, "pen poll", |h| h.state().bookii_polled && !h.state().tip.is_polling());
+    h.run_steps(3);
+}
+
 #[test]
 fn tiptoi_update_flow_in_german() {
     if !isolated("tiptoi_update_flow_in_german") {
@@ -270,11 +313,23 @@ fn tiptoi_update_flow_in_german() {
     click(&mut h, "1 Update");
     wait_text(&mut h, "Alle aktualisieren (1)");
 
-    click_exact(&mut h, "Aktualisieren");
-    wait(&mut h, "Weltkarte written", |_| fs::read(pen.join("Weltkarte.gme")).is_ok_and(|b| b == gme(57, "20141105")));
+    wait(&mut h, "the update button", |h| h.query_all_by_label("Aktualisieren").next().is_some());
+    click_until(&mut h, "Aktualisieren", "Weltkarte written", |_| fs::read(pen.join("Weltkarte.gme")).is_ok_and(|b| b == gme(57, "20141105")));
     gone(&mut h, "1 Update");
     gone(&mut h, "Neu: 2014-11-05");
     assert_eq!(fs::read(pen.join("QuizSport.gme")).unwrap(), gme(68, "20190101"), "untouched");
+
+    assert_eq!(Phase::ReadingPen.short_label(), "lese vom Stift");
+    assert_eq!(Phase::Verifying.short_label(), "prüfe");
+    click_exact(&mut h, "Sichern");
+    wait(&mut h, "backup snapshot created", |_| {
+        fs::read_dir(f.path("backups/SER00001"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| !e.file_name().to_string_lossy().ends_with(".partial"))
+    });
+    assert!(find(&h, "schreibe auf den Stift").is_none());
 
     // Umlauts: "maerchen" finds "Märchen".
     click(&mut h, "tiptoi-Katalog");
@@ -297,6 +352,11 @@ fn two_pens_switch_and_language() {
 
     wait_text(&mut h, "CONNECTED PENS");
     wait_text(&mut h, "Bauernhof");
+    wait_text(&mut h, "SER00001");
+    re_poll(&mut h);
+    re_poll(&mut h);
+    assert!(find(&h, "All Catalogs").is_some() && find(&h, "My pen").is_none(), "switched store: {:?}", labels(&h));
+
     click(&mut h, "SER00001");
     wait_text(&mut h, "My pen");
     wait_text(&mut h, "Weltkarte");
@@ -336,33 +396,9 @@ fn second_bookii_pen_stays_chosen_after_rescan() {
     wait_text(&mut h, "Zirkus");
     gone(&mut h, "Bauernhof");
     click_exact(&mut h, "Rescan");
-    // A few pen polls later, still the pen the user picked.
-    let until = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < until {
-        h.step();
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    re_poll(&mut h);
+    re_poll(&mut h);
     assert!(find(&h, "Zirkus").is_some() && find(&h, "Bauernhof").is_none(), "{:?}", labels(&h));
-}
-
-#[test]
-fn both_pen_families_at_start_keep_the_saved_store() {
-    if !isolated("both_pen_families_at_start_keep_the_saved_store") {
-        return;
-    }
-    let f = Fixture::new(&["PEN", "tiptoi"]);
-    f.bookii_pen("PEN");
-    f.tiptoi_pen("tiptoi");
-    let mut h = f.app(None, "bookii", "en");
-
-    wait_text(&mut h, "Bauernhof");
-    wait_text(&mut h, "SER00001");
-    let until = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < until {
-        h.step();
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(find(&h, "All Catalogs").is_some() && find(&h, "My pen").is_none(), "switched store: {:?}", labels(&h));
 }
 
 #[test]
@@ -406,4 +442,90 @@ fn damaged_titles_are_found_downloaded_again_or_deleted() {
     gone(&mut h, "Beschädigt");
     gone(&mut h, "beschädigter Titel");
     assert!(pen.join("Weltkarte.gme").is_file() && pen.join("QuizSport.gme").is_file());
+}
+
+#[test]
+fn tiptoi_parallel_join_queue_and_cancel() {
+    if !isolated("tiptoi_parallel_join_queue_and_cancel") {
+        return;
+    }
+    let f = Fixture::new(&[]);
+    let pen = f.tiptoi_pen("tiptoi");
+    f.srv.hold("/Weltkarte.gme");
+    f.srv.hold("/WWW_Wald.gme");
+    let mut h = f.app(Some(pen), "tiptoi", "de");
+
+    wait_text(&mut h, "Weltkarte");
+    wait(&mut h, "the update button", |h| h.query_all_by_label("Aktualisieren").next().is_some());
+    click_until(&mut h, "Aktualisieren", "Weltkarte request sent", |_| !f.srv.gets("/Weltkarte.gme").is_empty());
+    click_exact(&mut h, "Titel prüfen");
+    wait_text(&mut h, "Danach:");
+    click(&mut h, "tiptoi-Katalog");
+    wait_text(&mut h, "WWW Wald");
+    click_exact(&mut h, "Installieren");
+    wait_text(&mut h, "In Arbeit");
+
+    click_exact(&mut h, "Abbrechen");
+    f.srv.release("/Weltkarte.gme");
+    f.srv.release("/WWW_Wald.gme");
+    gone(&mut h, "Danach:");
+    gone(&mut h, "In Arbeit");
+    gone(&mut h, "Abbrechen");
+}
+
+fn kondoo_zip(srv: &Server, path: &str, mid: &str, title: &str) -> crate::kondoo::Item {
+    use std::io::Write;
+    let body = vec![0x55u8; 4096];
+    let name = format!("{mid}_de.kii");
+    let mut z = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    z.start_file(&name, zip::write::SimpleFileOptions::default()).unwrap();
+    z.write_all(&body).unwrap();
+    let bytes = z.finish().unwrap().into_inner();
+    srv.put(path, &bytes);
+    srv.hold(path);
+    crate::kondoo::Item {
+        mid: mid.into(),
+        title: title.into(),
+        url: srv.url(path),
+        zip_len: bytes.len() as u64,
+        last_modified: "Mon, 01 Jan 2024 00:00:00 GMT".into(),
+        entries: vec![crate::kondoo::Entry { name, crc: crc32fast::hash(&body), size: body.len() as u64 }],
+    }
+}
+
+#[test]
+fn bookii_catalog_stays_clickable_during_transfer_and_cancels() {
+    if !isolated("bookii_catalog_stays_clickable_during_transfer_and_cancels") {
+        return;
+    }
+    let f = Fixture::new(&[]);
+    let pen = f.bookii_pen("PEN");
+    let items = vec![
+        kondoo_zip(&f.srv, "/drachen.zip", "09540", "Drachen"),
+        kondoo_zip(&f.srv, "/ritterburg.zip", "07777", "Ritterburg"),
+    ];
+    fs::write(f.path("home/cache/kondoo.json"), serde_json::to_vec(&items).unwrap()).unwrap();
+    let mut h = f.app(Some(pen), "bookii", "en");
+
+    wait_text(&mut h, "Bauernhof");
+    click(&mut h, "All Catalogs");
+    wait_text(&mut h, "Drachen");
+    wait_text(&mut h, "Ritterburg");
+    click_exact(&mut h, "Only Kondoo");
+    click_exact(&mut h, "Install");
+    wait_text(&mut h, "In progress");
+    assert_eq!(h.query_all_by_label("Reinstall").count(), 1, "second book must stay clickable: {:?}", labels(&h));
+    click_exact(&mut h, "Reinstall");
+    wait(&mut h, "both books in progress", |h| h.query_all_by_label("In progress").count() == 2);
+    assert!(h.query_all_by_label("Install").next().is_none() && h.query_all_by_label("Reinstall").next().is_none());
+
+    click(&mut h, "Transfers");
+    click_exact(&mut h, "Cancel Active");
+    f.srv.release("/drachen.zip");
+    f.srv.release("/ritterburg.zip");
+    click(&mut h, "All Catalogs");
+    gone(&mut h, "In progress");
+    wait(&mut h, "Install and Reinstall buttons back", |h| {
+        h.query_all_by_label("Install").count() == 1 && h.query_all_by_label("Reinstall").count() == 1
+    });
 }

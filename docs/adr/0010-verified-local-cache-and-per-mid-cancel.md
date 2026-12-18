@@ -19,13 +19,16 @@ the deleted book back onto the pen.
      so retries always start clean.
    - Kondoo ZIP archives are extracted to local SSD and every member is verified against its ZIP
      central-directory CRC32 + size before streaming to the pen.
-   - `copy_to_pen` paces `sync_data()` every 4 MiB, flushes (`sync_all`), drops OS page cache on
+   - `copy_to_pen` paces `sync_data()` every 1 MiB, flushes (`sync_all`), drops OS page cache on
      Linux (`posix_fadvise(DONTNEED)`), and re-hashes the `.part` file directly from the pen before
      atomic rename and parent-directory fsync.
-2. **Per-MID cancellation (`ProgressSink::is_mid_cancelled`)**:
+2. **Per-MID cancellation (`ProgressSink::is_job_cancelled` / `is_mid_cancelled`)**:
+   - `is_job_cancelled(mid)` checks both global cancel (`is_cancelled`) and per-MID cancel
+     (`is_mid_cancelled`).
    - Deleting a book immediately adds its MID to `cancelled_mids`, aborting any active download,
      extraction, or pen write for that MID (including skipping `rename` if a flush was in flight),
-     removes it from `TBD.TXT`, removes matching cache files, and updates the UI immediately.
+     removes it from `TBD.TXT`, removes matching cache files, drops it from queued jobs, and updates
+     the UI immediately.
 
 ## Consequences
 - Reinstalling cached books is instant and cryptographically verified end-to-end onto the pen.

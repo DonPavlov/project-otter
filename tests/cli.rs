@@ -96,39 +96,55 @@ fn s(p: &Path) -> &str {
 }
 
 #[test]
-fn help_lists_commands() {
-    let out = Env::new().ok(&["--help"]);
+fn help_and_not_a_pen() {
+    let env = Env::new();
+    let out = env.ok(&["--help"]);
     for cmd in ["info", "list", "sync", "catalog", "clean", "recordings"] {
         assert!(out.contains(cmd), "{cmd} missing from --help:\n{out}");
     }
+    let out = env.run(&["--pen", s(env.dir.path()), "list"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a supported pen"));
 }
 
 #[test]
-fn info_reads_settings_and_storage() {
+fn bookii_info_list_clean_remove_and_logs() {
     let env = Env::new();
     let pen = env.pen();
-    // Today's server answers, as `sync` would have cached them.
+    let p = s(&pen);
     let cache = env.home().join("cache");
     fs::create_dir_all(&cache).unwrap();
     fs::write(cache.join("software_firmware.json"), "13").unwrap();
     fs::write(cache.join("software_imageiso.json"), "7").unwrap();
-    let out = env.ok(&["--pen", s(&pen), "info"]);
+
+    let out = env.ok(&["--pen", p, "info"]);
     assert!(out.contains("firmwareVersion") && out.contains("12"), "{out}");
     assert!(out.contains("Storage:"), "no disk space shown:\n{out}");
     assert!(out.contains("Books:     2"), "{out}");
     assert!(out.contains("Requested: 09541"), "{out}");
     assert!(out.contains("Server:    firmware 13 (pen 12), image 7 (pen 7)"), "{out}");
-}
 
-#[test]
-fn list_ignores_junk_and_partial_files() {
-    let env = Env::new();
-    let pen = env.pen();
-    let out = env.ok(&["--pen", s(&pen), "list"]);
+    let out = env.ok(&["--pen", p, "list"]);
     assert!(out.contains("09540") && out.contains("Drachen"), "{out}");
     assert!(out.contains("01234") && out.contains("Bauernhof"), "{out}");
-    assert!(out.contains("2 books"), "{out}");
-    assert!(!out.contains("._"), "{out}");
+    assert!(out.contains("2 books") && !out.contains("._"), "{out}");
+    let log = env.home().join("cache/logs/otter.log");
+    assert!(log.is_file(), "no log at {}", log.display());
+
+    env.ok(&["--pen", p, "remove", "9540", "--yes"]);
+    let out = env.ok(&["--pen", p, "list"]);
+    assert!(!out.contains("09540") && out.contains("1 books"), "{out}");
+    assert!(!pen.join("book/._09540_de.kii").exists());
+    assert!(!env.run(&["--pen", p, "remove", "9540", "--yes"]).status.success());
+
+    env.ok(&["--pen", p, "clean", "--yes"]);
+    let mut left: Vec<String> = fs::read_dir(pen.join("book"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["01234_de.kii", "01234_de.png", "01234_de.txt"]);
+    assert!(env.ok(&["--pen", p, "clean", "--yes"]).contains("nothing to clean"));
 }
 
 #[test]
@@ -141,51 +157,6 @@ fn works_with_upper_case_folders() {
     fs::rename(pen.join("BOOK.tmp"), pen.join("BOOK")).unwrap();
     let out = env.ok(&["--pen", s(&pen), "list"]);
     assert!(out.contains("2 books"), "{out}");
-}
-
-#[test]
-fn not_a_pen_is_an_error() {
-    let env = Env::new();
-    let out = env.run(&["--pen", s(env.dir.path()), "list"]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not a supported pen"));
-}
-
-#[test]
-fn clean_removes_only_junk() {
-    let env = Env::new();
-    let pen = env.pen();
-    env.ok(&["--pen", s(&pen), "clean", "--yes"]);
-    let mut left: Vec<String> = fs::read_dir(pen.join("book"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    left.sort();
-    assert_eq!(
-        left,
-        [
-            "01234_de.kii",
-            "01234_de.png",
-            "01234_de.txt",
-            "09540_de.kii",
-            "09540_de.png",
-            "09540_de.txt"
-        ]
-    );
-    assert!(env.ok(&["--pen", s(&pen), "clean", "--yes"]).contains("nothing to clean"));
-}
-
-#[test]
-fn remove_deletes_a_book() {
-    let env = Env::new();
-    let pen = env.pen();
-    env.ok(&["--pen", s(&pen), "remove", "9540", "--yes"]);
-    let out = env.ok(&["--pen", s(&pen), "list"]);
-    assert!(!out.contains("09540") && out.contains("1 books"), "{out}");
-    assert!(!pen.join("book").join("._09540_de.kii").exists());
-
-    let missing = env.run(&["--pen", s(&pen), "remove", "9540", "--yes"]);
-    assert!(!missing.status.success());
 }
 
 #[test]
@@ -207,15 +178,6 @@ fn recordings_backup_and_restore() {
     assert!(out.contains("No longer on the pen (1)") && out.contains("record/REC0001.wav"), "{out}");
     env.ok(&["--pen", s(&pen), "recordings", "--dir", b, "restore"]);
     assert_eq!(fs::read(rec.join("REC0001.wav")).unwrap(), vec![7u8; 4096]);
-}
-
-#[test]
-fn keeps_logs_in_otter_home() {
-    let env = Env::new();
-    let pen = env.pen();
-    env.ok(&["--pen", s(&pen), "list"]);
-    let log = env.home().join("cache").join("logs").join("otter.log");
-    assert!(log.is_file(), "no log at {}", log.display());
 }
 
 /// A .gme with the header fields Otter reads: product id at 0x14, version date after the banner.
@@ -244,39 +206,6 @@ fn tiptoi_pen_with(env: &Env, name: &str, log: [&str; 4], titles: &[(&str, u32, 
         fs::write(root.join(file), gme(*id, date)).unwrap();
     }
     root
-}
-
-fn tiptoi_pen(env: &Env) -> PathBuf {
-    tiptoi_pen_with(env, "tiptoi", ["SER123", "6GE020", "GERMAN", "3202N"], &[("Weltkarte.gme", 57, "20130417")])
-}
-
-#[test]
-fn tiptoi_info_list_backup_remove() {
-    let env = Env::new();
-    let pen = tiptoi_pen(&env);
-    let out = env.ok(&["--pen", s(&pen), "tiptoi", "info"]);
-    assert!(out.contains("SER123") && out.contains("6GE020") && out.contains("Titles:    1"), "{out}");
-    let out = env.ok(&["--pen", s(&pen), "tiptoi", "list"]);
-    assert!(out.contains("20130417") && out.contains("Weltkarte.gme"), "{out}");
-
-    let b = env.dir.path().join("bk");
-    let out = env.ok(&["--pen", s(&pen), "tiptoi", "backup", "--dir", s(&b)]);
-    assert!(out.contains("backup:"), "{out}");
-    assert!(b.join("SER123").is_dir());
-
-    let out = env.run(&["--pen", s(&pen), "tiptoi", "remove", "Weltkarte"]);
-    assert!(!out.status.success() && pen.join("Weltkarte.gme").exists(), "needs --yes");
-    env.ok(&["--pen", s(&pen), "tiptoi", "remove", "57", "--yes"]);
-    assert!(!pen.join("Weltkarte.gme").exists());
-}
-
-#[test]
-fn bookii_command_on_tiptoi_pen_gives_hint() {
-    let env = Env::new();
-    let pen = tiptoi_pen(&env);
-    let out = env.run(&["--pen", s(&pen), "info"]);
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && err.contains("is a tiptoi pen"), "{err}");
 }
 
 #[test]
@@ -325,17 +254,23 @@ fn tiptoi_catalog_update_add_clean_restore_firmware() {
         ["SER_R3", "N0038MT", "GERMAN", "3202N"],
         &[("Weltkarte.gme", 57, "20130417"), ("QuizSport.gme", 68, "20190101")],
     );
+    let p = s(&pen);
+    let out = env.run(&["--pen", p, "info"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("is a tiptoi pen"), "{err}");
+    let out = ok(&["--pen", p, "tiptoi", "info"]);
+    assert!(out.contains("SER_R3") && out.contains("N0038MT") && out.contains("Titles:    2"), "{out}");
+
     // Same title (unique id 57) under another name: replaced, not kept next to the update.
     fs::write(pen.join("WK_copy.gme"), gme(57, "20130417")).unwrap();
     fs::create_dir_all(pen.join(".Spotlight-V100")).unwrap();
     fs::write(pen.join(".Spotlight-V100/Store-V2"), b"x").unwrap();
     fs::write(pen.join("._Weltkarte.gme"), b"x").unwrap();
     fs::write(pen.join("leftover.gme.part"), b"x").unwrap();
-    let p = s(&pen);
 
     let out = ok(&["--pen", p, "tiptoi", "list"]);
     let line = |name: &str| out.lines().find(|l| l.contains(name)).unwrap_or_default().to_string();
-    assert!(line("Weltkarte.gme").contains("update available"), "{out}");
+    assert!(line("Weltkarte.gme").contains("20130417") && line("Weltkarte.gme").contains("update available"), "{out}");
     // Shares id 68 with a newer title; must not be offered that one.
     assert!(line("QuizSport.gme").contains("up to date"), "{out}");
 
@@ -373,8 +308,11 @@ fn tiptoi_catalog_update_add_clean_restore_firmware() {
     assert!(pen.join("Weltkarte.gme").is_file() && pen.join(".tiptoi.log").is_file());
 
     let bk = env.dir.path().join("bk");
-    ok(&["--pen", p, "tiptoi", "backup", "--dir", s(&bk)]);
-    ok(&["--pen", p, "tiptoi", "remove", "WWW_Wald", "--yes"]);
+    let out = ok(&["--pen", p, "tiptoi", "backup", "--dir", s(&bk)]);
+    assert!(out.contains("backup:") && bk.join("SER_R3").is_dir(), "{out}");
+    assert!(!env.run(&["--pen", p, "tiptoi", "remove", "WWW_Wald"]).status.success() && pen.join("WWW_Wald.gme").exists(), "needs --yes");
+    ok(&["--pen", p, "tiptoi", "remove", "810", "--yes"]);
+    assert!(!pen.join("WWW_Wald.gme").exists());
     let snap = fs::read_dir(bk.join("SER_R3")).unwrap().flatten().next().unwrap().path();
     let out = ok(&["--pen", p, "tiptoi", "restore", s(&snap)]);
     assert!(out.contains("WWW_Wald.gme") && pen.join("WWW_Wald.gme").is_file(), "{out}");

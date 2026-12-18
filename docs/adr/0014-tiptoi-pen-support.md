@@ -35,15 +35,23 @@ Observations (read-only on two pens, each backed up and verified by SHA-256 firs
 - **Covers** come from article numbers on the service page: a catalog title matches a page title
   with the same words (umlauts, case, camel case and filler words ignored) or the closest one
   containing them all; ambiguous matches get no cover rather than a wrong one.
-- **Matching**: installed titles match catalog entries by file name first, by id only when the id
-  is unique. Downloads must carry a valid `.gme` header; writes go through `.part`, `fsync`,
-  read-back SHA-256 and rename, as for BOOKii books (ADR 0005, 0010).
+- **Matching & transfers**: installed titles match catalog entries by file name first, by id only
+  when the id is unique. Downloads must carry a valid `.gme` header; writes go through `.part`,
+  `fsync` (`sync_all`), read-back SHA-256 and rename under `pen::write_lock` (ADR 0005, 0010).
+  `tiptoi::install_many` uses the shared pipeline (`src/pipeline.rs`): up to `parallel` downloads
+  at once (GUI `cfg.parallel`, CLI 3) while one writer puts finished titles onto the pen. In the
+  GUI, titles clicked during an install join the running batch, other actions queue behind it
+  ("Next:" / "Danach:"), and Cancel stops the active run and clears the queue.
 - **Firmware** is offered only when the catalog firmware is for the pen's own revision, and is
   staged only after its checksum matches. The pen installs it itself.
 - **Never check or repair a tiptoi pen's filesystem** (automount, adopt and repair skip it).
   `OTTER_NO_AUTOMOUNT` turns mounting, adopting and repairing off for tests.
+- **Damaged-title check**: `otter tiptoi check` (and GUI Check) reads every `.gme` and reports
+  corrupted files; `--redownload` fetches replacements through `install_many`.
 - **Backups** copy the whole pen into `<backup dir>/<serial>/<timestamp>/`, hard-linking files
-  unchanged since the last backup; restore puts missing titles back.
+  unchanged since the last backup, under `Phase::ReadingPen` ("reading the pen" / "lese vom Stift").
+  Copies check for cancel every 1 MiB and remove the unfinished backup folder when cancelled;
+  restore puts missing titles back.
 
 ## How this was worked out
 The tiptoi support was reverse engineered with AI agents: by reading two pens' files (read-only,

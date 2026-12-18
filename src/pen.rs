@@ -744,6 +744,21 @@ pub fn find_ci(dir: &Path, name: &str) -> PathBuf {
     dir.join(name)
 }
 
+/// One writer per pen at a time, whatever writes (BOOKii and tiptoi jobs, several at once):
+/// downloads and unpacking run in parallel, writing to the pen never does. Not reentrant.
+pub fn write_lock(root: &Path) -> std::sync::MutexGuard<'static, ()> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static LOCKS: Mutex<Option<HashMap<PathBuf, &'static Mutex<()>>>> = Mutex::new(None);
+    let lock = *LOCKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .entry(root.to_path_buf())
+        .or_insert_with(|| Box::leak(Box::new(Mutex::new(()))));
+    lock.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// `OTTER_MOUNTS`: folders that stand in for the mounted drives (tests, GUI harness).
 pub(crate) fn fake_mounts() -> Option<Vec<PathBuf>> {
     let v = std::env::var_os("OTTER_MOUNTS").filter(|v| !v.is_empty())?;
@@ -1075,6 +1090,8 @@ impl Pen {
         Ok(map.into_values().collect())
     }
 
+    /// Not under `write_lock`: a delete must not wait behind a long copy. Callers that race a
+    /// transfer hold `sync::PEN_COMMIT_LOCK`, which the copy also takes before its rename.
     pub fn delete_book(&self, b: &Book) -> Result<()> {
         for ext in [
             "kii", "png", "txt", "part", "kii.part", "png.part", "txt.part",
