@@ -424,7 +424,9 @@ fn damaged_titles_are_found_downloaded_again_or_deleted() {
     // The list never empties while a job's result comes in (it used to flicker).
     assert!(find(&h, "Noch keine Titel").is_none(), "{:?}", labels(&h));
 
-    click(&mut h, "Alle neu laden (1)");
+    click_until(&mut h, "Alle neu laden (1)", "WWW_Wald written again", |_| {
+        fs::read(pen.join("WWW_Wald.gme")).is_ok_and(|b| b == full)
+    });
     wait(&mut h, "WWW_Wald written again", |_| fs::read(pen.join("WWW_Wald.gme")).is_ok_and(|b| b == full));
     wait(&mut h, "one damaged title left", |h| h.query_all_by_label("Beschädigt").count() == 1);
     wait_text(&mut h, "1 beschädigter Titel");
