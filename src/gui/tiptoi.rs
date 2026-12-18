@@ -534,7 +534,8 @@ impl TiptoiUi {
                     });
                     self.backups_cache = tiptoi::list_all_backups(&self.backup_dir);
                     self.known_cache = tiptoi::load_known_pens();
-                    self.titles_for = None;
+                    // Read the titles again but keep showing the old list until they arrive.
+                    self.reload_titles();
                     self.poll_pens();
                 }
             }

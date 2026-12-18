@@ -37,6 +37,7 @@ All notable changes to Project Otter. Versions follow [semantic versioning](http
 - The tiptoi catalog stays fast with many titles on the pen; covers use less memory.
 - Eject on Linux no longer gets undone by Otter mounting the pen again.
 - Remaining English task names in the German interface are translated.
+- The list of titles on a tiptoi pen no longer flickers empty after an install, delete or check.
 
 ### Tests
 - The window is now tested automatically: the real app clicked through on a virtual screen, on Linux and as the Windows build under Wine, against fake pens. Runs on every push ([ADR 0015](docs/adr/0015-automated-gui-tests.md)).

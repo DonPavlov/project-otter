@@ -384,7 +384,9 @@ fn damaged_titles_are_found_downloaded_again_or_deleted() {
     assert!(find(&h, "Beschädigt").is_none(), "only a check marks titles damaged");
     click_exact(&mut h, "Titel prüfen");
     wait_text(&mut h, "2 beschädigte Titel");
-    assert_eq!(h.query_all_by_label("Beschädigt").count(), 2, "{:?}", labels(&h));
+    wait(&mut h, "two damaged pills", |h| h.query_all_by_label("Beschädigt").count() == 2);
+    // The list never empties while a job's result comes in (it used to flicker).
+    assert!(find(&h, "Noch keine Titel").is_none(), "{:?}", labels(&h));
 
     click(&mut h, "Alle neu laden (1)");
     wait(&mut h, "WWW_Wald written again", |_| fs::read(pen.join("WWW_Wald.gme")).is_ok_and(|b| b == full));
