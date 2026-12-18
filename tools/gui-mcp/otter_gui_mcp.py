@@ -303,10 +303,14 @@ class Session:
             raise RuntimeError("Otter is not running; call launch first" + (f"\n{self.app_log()}" if self.fx else ""))
 
     def app_log(self, lines=40):
+        """The start of Otter's output (where its error message is) and the last lines."""
         try:
-            return "\n".join((self.fx.dir / "app.log").read_text(errors="replace").splitlines()[-lines:])
+            all_lines = (self.fx.dir / "app.log").read_text(errors="replace").splitlines()
         except OSError:
             return ""
+        if len(all_lines) <= lines:
+            return "\n".join(all_lines)
+        return "\n".join(all_lines[:15] + ["..."] + all_lines[-(lines - 15):])
 
     def screenshot(self, name=None):
         self.need()
