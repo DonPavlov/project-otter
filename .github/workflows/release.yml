@@ -70,18 +70,16 @@ jobs:
             target/release-debuginfo/otter "target/$WIN/release-debuginfo/otter.exe"
 
       # The shipped binaries keep their debug ID but not the debug info.
-      - name: Package binaries and SHA-256 checksums
+      - name: Package binaries
         run: |
           mkdir -p dist
           strip -o dist/otter-linux-x86_64 target/release-debuginfo/otter
           x86_64-w64-mingw32-strip -o dist/otter-windows-x86_64.exe "target/$WIN/release-debuginfo/otter.exe"
           tools/build-appimage.sh --bin dist/otter-linux-x86_64 --out dist/otter-linux-x86_64.AppImage
           APPIMAGE_EXTRACT_AND_RUN=1 dist/otter-linux-x86_64.AppImage --version
-          cd dist
-          for f in otter-linux-x86_64 otter-linux-x86_64.AppImage otter-windows-x86_64.exe; do sha256sum "$f" > "$f.sha256"; done
-          ls -lh
+          ls -lh dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: binaries
           path: dist/*
@@ -92,7 +90,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
@@ -111,7 +109,7 @@ jobs:
           cat notes.md
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           body_path: notes.md
           files: artifacts/*

@@ -64,5 +64,4 @@ jobs:
           mkdir -p dist
           cp target/release-debuginfo/otter "dist/${{ matrix.asset }}"
           strip "dist/${{ matrix.asset }}"
-          (cd dist && shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256")
           gh release upload "$GITHUB_REF_NAME" dist/* --clobber --repo "$GITHUB_REPOSITORY"

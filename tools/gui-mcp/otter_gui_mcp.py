@@ -385,8 +385,9 @@ class Session:
         return path
 
     def ocr(self):
-        """Words on screen by OCR: [{text, x, y, w, h, line}] in screen pixels. Two passes, merged:
-        background removed (text on coloured buttons and pills) and plain grayscale."""
+        """Words on screen by OCR: [{text, x, y, w, h, line}] in screen pixels. Three passes, merged:
+        background removed (text on coloured buttons and pills), plain grayscale, and adaptive
+        threshold (low-contrast text on the selected nav item)."""
         if time.monotonic() - self._ocr_cache[0] < 0.45:
             return self._ocr_cache[1]
         shot = self.screenshot("ocr")
@@ -394,6 +395,7 @@ class Session:
             ("bg", 3, ["-resize", "300%", "-colorspace", "Gray", "(", "+clone", "-statistic", "Median", "15x15", ")",
                        "-compose", "difference", "-composite", "-normalize", "-negate"]),
             ("gray", 2, ["-colorspace", "Gray", "-negate", "-resize", "200%"]),
+            ("lat", 3, ["-resize", "300%", "-colorspace", "Gray", "-negate", "-lat", "45x45-5%"]),
         ]
 
         def run_pass(spec):
@@ -410,7 +412,7 @@ class Session:
 
         words = []
         try:
-            with concurrent.futures.ThreadPoolExecutor(2) as ex:
+            with concurrent.futures.ThreadPoolExecutor(len(passes)) as ex:
                 results = list(ex.map(run_pass, passes))
         finally:
             shot.unlink(missing_ok=True)
@@ -463,9 +465,11 @@ class Session:
                     y1 = max(w["y"] + w["h"] for w in seq)
                     alone = line_len[seq[0]["line"]] == len(want)
                     hits.append((not alone, ((x0 + x1) // 2, (y0 + y1) // 2)))
-            if not hits and len(want) == 1 and norm(want[0], cs):
+            # One OCR word holding the text, spaces dropped ("My pen" read as "Mypen").
+            joined = norm("".join(want), cs)
+            if not hits and joined:
                 hits = [(True, (w["x"] + w["w"] // 2, w["y"] + w["h"] // 2)) for w in words
-                        if norm(want[0], cs) in norm(w["text"], cs)]
+                        if joined in norm(w["text"], cs)]
             hits.sort(key=lambda h: h[0])
             if len(hits) > nth:
                 return hits[nth][1]

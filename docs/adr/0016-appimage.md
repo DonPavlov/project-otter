@@ -18,7 +18,7 @@ Observations:
 - `tools/build-appimage.sh` wraps the release binary with a desktop entry, icon and AppStream
   metadata. appimagetool 1.9.1 and runtime 20251108 are downloaded once and pinned by SHA-256
   (matching the digests GitHub publishes).
-- Releases ship `otter-linux-x86_64.AppImage` and its `.sha256` next to the bare binary.
+- Releases ship `otter-linux-x86_64.AppImage` next to the bare binary; the updater checks it against the SHA-256 digest GitHub lists for each asset.
 - Running as an AppImage, the self-updater downloads the AppImage asset and replaces `$APPIMAGE`;
   the menu entry Otter writes points at `$APPIMAGE`.
 - CI and `tools/test-all.sh` build the AppImage and run the GUI smoke test against it. The harness

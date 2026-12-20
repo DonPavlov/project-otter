@@ -76,7 +76,7 @@ jobs:
         run: tools/build-appimage.sh --bin target/debug/otter --out target/otter-linux-x86_64.AppImage
       - name: GUI smoke test (AppImage)
         run: python3 tools/gui-mcp/otter_gui_mcp.py smoke linux --bin target/otter-linux-x86_64.AppImage --out gui-smoke/appimage
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: gui-smoke-linux
@@ -118,7 +118,7 @@ jobs:
         env:
           WINEDEBUG: -all
         run: python3 tools/gui-mcp/otter_gui_mcp.py smoke windows --record --out gui-smoke
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: gui-smoke-windows
