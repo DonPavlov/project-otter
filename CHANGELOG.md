@@ -2,6 +2,11 @@
 
 All notable changes to Project Otter. Versions follow [semantic versioning](https://semver.org).
 
+## 0.9.2 (2026-12-20)
+
+### Changed
+- The releases page lists only the app files, without separate `.sha256` checksum files. Updates from inside the app are still checked against the checksum GitHub shows for each file.
+
 ## 0.9.1 (2026-12-19)
 
 ### Changed

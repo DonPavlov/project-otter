@@ -112,9 +112,7 @@ jobs:
         run: cargo test --locked --target x86_64-pc-windows-gnu
       - name: Build Windows app
         run: cargo build --locked --target x86_64-pc-windows-gnu
-      # Not yet seen green on GitHub's runners; reports without failing the run until it has.
       - name: GUI smoke test (Windows app under Wine)
-        continue-on-error: true
         env:
           WINEDEBUG: -all
         run: python3 tools/gui-mcp/otter_gui_mcp.py smoke windows --record --out gui-smoke
